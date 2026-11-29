@@ -194,6 +194,10 @@ def update(conn: psycopg.Connection, subscription_id: int, *, uploads: bool | No
     )
 
 
+def enable_autoclip_all(conn: psycopg.Connection) -> None:
+    conn.execute("UPDATE subscriptions SET autoclip_since = now(), updated_at = now() WHERE autoclip_since IS NULL")
+
+
 def export_subscriptions(conn: psycopg.Connection) -> list[dict]:
     """Every subscription as an export file lists it (import_subscriptions reads it back), by channel name."""
     rows = conn.execute(

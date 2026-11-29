@@ -947,6 +947,14 @@ def check_subscriptions(request: Request, db: Db):
     return respond(202, {"pending": pending})
 
 
+@router.post("/subscriptions/autoclip", status_code=204)
+def enable_autoclip_all(request: Request, db: Db):
+    with db.connect() as conn:
+        subs_repo.enable_autoclip_all(conn)
+    _wake_collector(request)
+    return Response(status_code=204)
+
+
 @router.get("/subscriptions/{subscription_id}")
 def get_subscription(db: Db, subscription_id: int):
     hours = _check_hours(db)

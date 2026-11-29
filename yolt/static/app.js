@@ -2037,12 +2037,13 @@ const FOLLOW_OPTIONS = [['uploads', 'Uploads'], ['streams', 'Finished livestream
 const followOf = (sub) => (sub.uploads && sub.streams ? 'both' : sub.uploads ? 'uploads' : 'streams');
 const followBody = (value) => ({ uploads: value !== 'streams', streams: value !== 'uploads' });
 const KIND_OPTIONS = [['', 'All videos'], ['upload', 'Uploads'], ['stream', 'Livestreams']];
-const RAIL_SHOW = [['all', 'All channels'], ['waiting', 'With videos to clip'], ['autoclip', 'Auto-clipping'],
+const RAIL_SHOW = [['all', 'Any status'], ['waiting', 'With videos to clip'],
   ['failed', 'Check failed'], ['checking', 'Waiting for a check']];
 
-const rail = { text: '', show: 'all' }; // the rail's filter, kept between visits to the page
+const rail = { text: '', show: 'all', autoclipOnly: false }; // filters kept between visits to the page
 let shownSubs = null; // the subscriptions the drawn page shows, so picking a channel needn't fetch them
 let bulk = null; // { stop } while a pasted list is being subscribed to
+let enablingAutoclipAll = false;
 
 async function allSubscriptions() {
   const out = [];
@@ -2060,7 +2061,6 @@ const checkFailed = (sub) => Boolean(sub.check_error) && !sub.check_pending;
 const RAIL_TESTS = {
   all: () => true,
   waiting: (s) => s.unclipped_count > 0,
-  autoclip: (s) => s.autoclip,
   failed: checkFailed,
   checking: (s) => s.check_pending,
 };
@@ -2131,7 +2131,8 @@ function renderRail() {
   if (!list || !subs) return;
   const words = fold(rail.text).split(/\s+/).filter(Boolean);
   const test = RAIL_TESTS[rail.show] || RAIL_TESTS.all;
-  const shown = subs.filter((s) => test(s) && words.every((w) => fold(`${s.name} ${s.handle ?? ''}`).includes(w)));
+  const eligible = rail.autoclipOnly ? subs.filter((s) => s.autoclip) : subs;
+  const shown = eligible.filter((s) => test(s) && words.every((w) => fold(`${s.name} ${s.handle ?? ''}`).includes(w)));
   const { channel } = view.filters;
   const empty = !subs.length ? 'No channels yet: subscribe to one above.'
     : !shown.length ? 'No channels match.' : '';
@@ -2140,13 +2141,17 @@ function renderRail() {
     + (empty ? `<li class="empty">${empty}</li>` : ''), 'data-channel');
 
   $('#rail-total').textContent = subs.length || '';
+  const autoclipAll = $('#sub-autoclip-all');
+  autoclipAll.disabled = enablingAutoclipAll || !subs.some((sub) => !sub.autoclip);
+  autoclipAll.textContent = enablingAutoclipAll ? 'Enabling auto-clip…' : 'Auto-clip all';
   $('#rail-filter').placeholder = `Filter ${subs.length === 1 ? 'the channel' : `${subs.length} channels`}`;
   for (const option of $('#rail-show').options) {
-    const label = `${RAIL_SHOW.find(([value]) => value === option.value)[1]} (${subs.filter(RAIL_TESTS[option.value]).length})`;
+    const count = eligible.filter(RAIL_TESTS[option.value]).length;
+    const label = `${RAIL_SHOW.find(([value]) => value === option.value)[1]} (${count})`;
     if (option.textContent !== label) option.textContent = label;
   }
   const pending = subs.filter((s) => s.check_pending).length;
-  const failed = subs.filter(checkFailed).length;
+  const failed = eligible.filter(checkFailed).length;
   const notes = [
     pending ? `<span class="spinner" aria-hidden="true"></span><span title="Channels are checked one at a time">Checking ${
       pending === 1 ? '1 channel' : `${pending} channels`}…</span>` : '',
@@ -2478,6 +2483,8 @@ async function showSubscriptions(params) {
           aria-controls="rail-list" value="${esc(rail.text)}">
         <select id="rail-show" aria-label="Which channels to list">${RAIL_SHOW.map(([value, label]) =>
     `<option value="${value}" ${value === rail.show ? 'selected' : ''}>${label}</option>`).join('')}</select>
+        <label class="check"><input type="checkbox" id="rail-autoclip" aria-controls="rail-list"
+          ${rail.autoclipOnly ? 'checked' : ''}> Auto-clip enabled only</label>
         <p class="rail-checking" id="rail-checking" aria-live="polite"></p>
         <ul class="rail-list" id="rail-list"></ul>
         <div class="rail-foot">
@@ -2485,6 +2492,8 @@ async function showSubscriptions(params) {
             title="Download every subscription as a JSON file, to import here or in another Yolt">Export</a>
           <button type="button" class="link-button" id="sub-import"
             title="Subscribe to the channels in an exported JSON file">Import…</button>
+          <button type="button" class="link-button" id="sub-autoclip-all" disabled
+            title="Auto-clip newly found videos from every subscribed channel">Auto-clip all</button>
           <input type="file" id="sub-import-file" accept=".json,application/json" hidden>
         </div>
       </nav>
@@ -2555,6 +2564,20 @@ function bindSubscriptionPage() {
     }
   });
 
+  $('#sub-autoclip-all').addEventListener('click', async () => {
+    enablingAutoclipAll = true;
+    renderRail();
+    try {
+      await api('/subscriptions/autoclip', { method: 'POST' });
+      if (onPage()) await refreshSubscriptions({ videos: false });
+    } catch (failure) {
+      alert(failure.message);
+    } finally {
+      enablingAutoclipAll = false;
+      if (onPage()) renderRail();
+    }
+  });
+
   $('#sub-import').addEventListener('click', () => $('#sub-import-file').click());
   $('#sub-import-file').addEventListener('change', (event) => {
     const input = event.currentTarget;
@@ -2597,6 +2620,10 @@ function bindSubscriptionPage() {
     if (onPage()) renderRail();
   };
   show.addEventListener('change', () => setShow(show.value));
+  $('#rail-autoclip').addEventListener('change', (event) => {
+    rail.autoclipOnly = event.currentTarget.checked;
+    if (onPage()) renderRail();
+  });
   $('#rail-checking').addEventListener('click', (event) => {
     const button = event.target.closest('[data-rail-show]');
     if (button) setShow(button.dataset.railShow);

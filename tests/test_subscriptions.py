@@ -525,6 +525,32 @@ def test_auto_clip_skips_videos_with_any_run_and_wakes_the_worker(collector, fak
 OTHER_ID = "UC" + "q" * 22
 
 
+def test_enable_auto_clip_for_all_subscriptions(client):
+    endpoint = f"{B}/subscriptions/autoclip"
+    assert client.post(endpoint).status_code == 204
+    third_id = "UC" + "r" * 22
+    imported = client.post(f"{B}/subscriptions/import", json={"subscriptions": [
+        {"channel_id": CHANNEL_ID, "autoclip": True},
+        {"channel_id": OTHER_ID, "uploads": False, "streams": True},
+        {"channel_id": third_id},
+    ]})
+    assert imported.status_code == 200, imported.text
+    before = {s["channel_id"]: s for s in client.get(f"{B}/subscriptions").json()["data"]}
+    assert all(before[channel]["autoclip_since"] is None for channel in (OTHER_ID, third_id))
+
+    assert client.post(endpoint).status_code == 204
+    after = {s["channel_id"]: s for s in client.get(f"{B}/subscriptions").json()["data"]}
+    assert after.keys() == before.keys()
+    assert all(s["autoclip"] and s["autoclip_since"] for s in after.values())
+    assert after[CHANNEL_ID]["autoclip_since"] == before[CHANNEL_ID]["autoclip_since"]
+    assert (after[OTHER_ID]["uploads"], after[OTHER_ID]["streams"]) == (False, True)
+
+    assert client.post(endpoint).status_code == 204
+    assert {s["channel_id"]: s["autoclip_since"] for s in client.get(f"{B}/subscriptions").json()["data"]} == {
+        channel: s["autoclip_since"] for channel, s in after.items()
+    }
+
+
 def test_export_then_import_brings_subscriptions_back(client, fake):
     fake.channels.append({"channel_id": OTHER_ID, "channel": "Other Pod", "uploader_id": "@other",
                           "channel_url": f"https://www.youtube.com/channel/{OTHER_ID}"})

@@ -2925,6 +2925,33 @@
         }
       }
     },
+    "/subscriptions/autoclip": {
+      "post": {
+        "tags": [
+          "Subscriptions"
+        ],
+        "operationId": "enableAutoclipAll",
+        "summary": "Enable auto-clip for every subscription",
+        "description": "Turns on auto-clip for newly found videos on every subscribed channel. Channels already auto-clipping keep their original activation time.",
+        "responses": {
+          "204": {
+            "description": "Auto-clip is enabled for all subscriptions."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "415": {
+            "$ref": "#/components/responses/UnsupportedMediaType"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/subscriptions/check": {
       "post": {
         "tags": [
