@@ -1438,23 +1438,27 @@ const FIELDS = {
   feed_mix: 'Mix by clip age',
 };
 
-// What a field shows: empty when it's at its default, which is the placeholder (an empty field saves as
-// "use the default"). A field set by an environment variable shows that value, locked.
-function shown(key, config) {
-  const value = config.values[key];
-  return config.env_overrides.includes(key) || value !== config.defaults[key] ? value : '';
-}
+const OPTIONAL_SETTINGS = new Set(['llm_endpoint', 'llm_model', 'embed_url']);
+const DEFAULT_LABEL = 'Use default';
 
 function field(key, config, { type = 'text', test = null, placeholder = '' } = {}) {
-  const locked = config.env_overrides.includes(key);
   const secret = key === 'llm_api_key';
-  const value = secret ? '' : shown(key, config);
-  const hint = secret && config.secrets_configured.includes(key) ? 'Saved — enter a new key to replace'
-    : (!secret && config.defaults[key]) || placeholder;
+  const value = secret ? '' : config.values[key];
+  const configured = secret && config.secrets_configured.includes(key);
+  const hint = configured ? 'Configured · enter a new key to replace'
+    : (OPTIONAL_SETTINGS.has(key) ? placeholder : config.defaults[key]) || placeholder;
+  const source = config.sources[key];
+  const reset = source === 'saved'
+    ? `<button type="button" class="link-button" data-reset-setting="${key}" aria-label="Use default for ${FIELDS[key]}">${DEFAULT_LABEL}</button>`
+    : '';
+  const turnOff = configured
+    ? '<button type="button" class="link-button" data-disable-key>Turn off API key</button>'
+    : '';
   const input = `<input id="f-${key}" name="${key}" type="${type}" value="${esc(value)}" spellcheck="false"
-    autocomplete="off" placeholder="${esc(hint)}" ${locked ? 'disabled' : ''}>`;
+    autocomplete="off" placeholder="${esc(hint)}">`;
   return `<div class="field">
-    <span class="label-row"><label for="f-${key}">${FIELDS[key]}</label>${locked ? '<span class="lock">Environment override</span>' : ''}
+    <span class="label-row"><label for="f-${key}">${FIELDS[key]}</label>
+      ${source === 'environment' ? '<span>Environment default</span>' : ''}${reset}${turnOff}
       ${test ? `<span class="result" id="r-${test}" role="status"></span>` : ''}</span>
     ${test ? `<span class="row">${input}<button type="button" class="box-button small" data-test="${test}"
       aria-label="Test ${esc(FIELDS[key])}">Test</button></span>` : input}
@@ -1468,11 +1472,12 @@ const CAPTION_OPTIONS = [
 ];
 
 function selectField(key, config, options) {
-  const locked = config.env_overrides.includes(key);
-  const value = config.values[key];
+  const value = config.sources[key] === 'saved' ? config.values[key] : '';
+  const fallback = config.defaults[key];
+  const defaultLabel = options.find(([option]) => option === fallback)?.[1] || fallback;
   return `<label class="field" for="f-${key}">
-    <span class="label-row"><span>${FIELDS[key]}</span>${locked ? '<span class="lock">Environment override</span>' : ''}</span>
-    <select id="f-${key}" name="${key}" ${locked ? 'disabled' : ''}>${options.map(([v, label]) =>
+    <span class="label-row"><span>${FIELDS[key]}</span></span>
+    <select id="f-${key}" name="${key}">${[['', `${DEFAULT_LABEL} (${defaultLabel})`], ...options].map(([v, label]) =>
     `<option value="${v}" ${v === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
   </label>`;
 }
@@ -1548,10 +1553,10 @@ async function clearAll(event) {
 async function showSettings() {
   const config = await api('/settings');
   if (state.view.name !== 'settings') return;
-  const hasKey = config.secrets_configured.includes('llm_api_key');
   main.innerHTML = `<form class="settings" id="settings-form" novalidate>
     <h1>Settings</h1>
-    <p class="hint">An empty field uses its default, shown in grey.</p>
+    <p class="hint">Settings shows the active values. Use default restores the environment or built-in value.
+      Clear an optional endpoint to turn it off.</p>
     <fieldset><legend>Subscriptions</legend>
       <div class="trio">
         ${field('subscription_check_hours', config, { type: 'number' })}
@@ -1573,7 +1578,7 @@ async function showSettings() {
       <label class="field instructions-field" for="f-clip_instructions">
         <span class="label-row"><span>${FIELDS.clip_instructions}</span></span>
         <textarea id="f-clip_instructions" name="clip_instructions" rows="3" maxlength="1000"
-          placeholder="${esc(config.defaults.clip_instructions)}">${esc(shown('clip_instructions', config))}</textarea>
+          placeholder="${esc(config.defaults.clip_instructions)}">${esc(config.values.clip_instructions)}</textarea>
       </label>
       <p class="hint">Sent to Highlightr as its "preferred style" when picking and ranking clips.
         You can override it per link.</p>
@@ -1595,7 +1600,6 @@ async function showSettings() {
       ${field('llm_endpoint', config, { type: 'url', test: 'llm' })}
       ${field('llm_model', config, { placeholder: "The endpoint's default model" })}
       ${field('llm_api_key', config, { type: 'password', placeholder: 'Optional' })}
-      ${hasKey ? '<label class="field"><span class="label-row"><span><input type="checkbox" id="clear-key"> Remove saved API key</span></span></label>' : ''}
     </fieldset>
     <fieldset><legend>Search · Embeddings</legend>
       ${field('embed_url', config, { type: 'url', test: 'embeddings' })}
@@ -1639,19 +1643,31 @@ async function showSettings() {
   form.elements.color_mode.addEventListener('change', (event) => setColorMode(event.target.value));
   form.elements.nav_layout.addEventListener('change', (event) => setNavLayout(event.target.value));
   $('#clear-all').addEventListener('click', clearAll);
+  form.addEventListener('input', (event) => {
+    delete event.target.dataset.settingAction;
+    $('#settings-status').textContent = '';
+  });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const status = $('#settings-status');
     const update = {};
     for (const key of Object.keys(FIELDS)) {
       const input = form.elements[key];
-      if (!input || input.disabled) continue;
-      if (key === 'llm_api_key') {
-        if ($('#clear-key')?.checked) update[key] = '';
-        else if (input.value.trim()) update[key] = input.value.trim();
+      if (!input) continue;
+      const value = input.value.trim();
+      if (input.dataset.settingAction === 'default') {
+        update[key] = '';
         continue;
       }
-      update[key] = input.value.trim();
+      if (key === 'llm_api_key') {
+        if (input.dataset.settingAction === 'off') update[key] = null;
+        else if (value) update[key] = value;
+        continue;
+      }
+      const initial = key === 'youtube_captions' && config.sources[key] !== 'saved' ? '' : config.values[key];
+      if (value !== initial.trim()) {
+        update[key] = !value && OPTIONAL_SETTINGS.has(key) && config.defaults[key] ? null : value;
+      }
     }
     $('#save-settings').disabled = true;
     status.textContent = 'Saving…';
@@ -1667,6 +1683,16 @@ async function showSettings() {
   });
 
   form.addEventListener('click', async (event) => {
+    const reset = event.target.closest('[data-reset-setting]');
+    const turnOff = event.target.closest('[data-disable-key]');
+    if (reset || turnOff) {
+      const key = reset ? reset.dataset.resetSetting : 'llm_api_key';
+      const input = form.elements[key];
+      input.dataset.settingAction = reset ? 'default' : 'off';
+      input.value = reset ? config.defaults[key] ?? '' : '';
+      $('#settings-status').textContent = 'Press Save to apply.';
+      return;
+    }
     const button = event.target.closest('[data-test]');
     if (!button) return;
     const service = button.dataset.test;
@@ -1674,17 +1700,18 @@ async function showSettings() {
     result.className = 'result';
     result.textContent = 'Testing…';
     button.disabled = true;
-    // An empty field means its default, so that's what gets tested.
-    const value = (key) => form.elements[key].value.trim() || config.defaults[key];
+    const value = (key) => form.elements[key].value.trim()
+      || (OPTIONAL_SETTINGS.has(key) ? '' : config.defaults[key]);
     try {
       const body = { service };
       if (service === 'llm') {
         body.url = value('llm_endpoint');
         body.model = value('llm_model');
-        // A typed key wins; otherwise the server uses the saved one unless it's being removed.
-        const key = form.elements.llm_api_key.value.trim();
+        const input = form.elements.llm_api_key;
+        const key = input.value.trim();
         if (key) body.api_key = key;
-        else if ($('#clear-key')?.checked) body.api_key = '';
+        else if (input.dataset.settingAction === 'off') body.api_key = '';
+        else if (input.dataset.settingAction === 'default') body.use_default_key = true;
       } else if (service === 'embeddings') {
         body.url = value('embed_url');
         body.model = value('embed_model');

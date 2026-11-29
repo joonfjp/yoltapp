@@ -987,7 +987,7 @@ class SettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     parakeet_url: str | None = None
     parakeet_model: str | None = None
-    youtube_captions: Literal["any", "manual", "off"] | None = None
+    youtube_captions: Literal["", "any", "manual", "off"] | None = None
     highlightr_url: str | None = None
     llm_endpoint: str | None = None
     llm_model: str | None = None
@@ -1011,21 +1011,24 @@ class ServiceTest(BaseModel):
     url: str
     model: str | None = None
     api_key: str | None = None
+    use_default_key: bool = False
 
 
 def settings_view(db: Database) -> dict:
-    values = db.settings()
+    values, sources = db.settings_with_sources()
     secrets = [k for k, s in SETTINGS.items() if s.secret]
     return {
         "values": {k: ("" if k in secrets else v) for k, v in values.items()},
-        "defaults": {k: db.defaults[k] for k, s in SETTINGS.items() if not s.secret},
+        "defaults": {k: db.setting_fallback(k) for k, s in SETTINGS.items() if not s.secret},
         "secrets_configured": [k for k in secrets if values[k]],
-        "env_overrides": sorted(db.env_overrides()),
+        "sources": sources,
+        "env_overrides": [],
+        "service_url_sources": {k: sources[k] for k in ("parakeet_url", "highlightr_url")},
     }
 
 
 def _settings_errors(update: dict[str, str], merged: dict[str, str]) -> ErrorList:
-    """Problems with the non-empty values in `update`; an empty one means the default."""
+    """Validate effective values for updated keys and checks that span multiple settings."""
     errors = ErrorList()
     given = {k: v for k, v in update.items() if v}
     for key, label in (("parakeet_url", "Parakeet"), ("highlightr_url", "Highlightr"),
@@ -1085,18 +1088,19 @@ def get_settings(db: Db):
 
 @router.put("/settings")
 def update_settings(request: Request, db: Db, body: SettingsUpdate):
-    update = {k: v.strip() for k, v in body.model_dump(exclude_none=True).items()}
-    locked = sorted(db.env_overrides() & update.keys())
-    if locked:
-        raise ApiProblem(409, "locked", "Set by an environment variable", errors=[
-            FieldError("locked", f"`{k}` is set by {SETTINGS[k].env} and can't be changed here.", pointer=f"/{k}")
-            for k in locked])
-    defaults = {k: v or db.defaults[k] for k, v in update.items()}
-    _settings_errors(update, db.settings() | defaults).raise_if_any()
+    update = {}
+    for key, value in body.model_dump(exclude_unset=True).items():
+        if value is None:
+            if SETTINGS[key].default == "":
+                update[key] = ""  # an explicit empty override
+        else:
+            update[key] = value.strip() or None  # restore the fallback
+    before = db.settings()
+    effective = {k: db.setting_fallback(k) if v is None else v for k, v in update.items()}
+    _settings_errors(effective, before | effective).raise_if_any()
     for key in ("parakeet_url", "highlightr_url", "llm_endpoint", "embed_url"):
         if update.get(key):
             update[key] = update[key].rstrip("/")
-    before = db.settings()
     db.save_settings(update)
     after = db.settings()
     if any(before[k] != after[k] for k in ("embed_url", "embed_model")):
@@ -1129,6 +1133,9 @@ def test_service(request: Request, db: Db, embed: Embed, body: ServiceTest):
                 model = (saved["llm_model"] if body.model is None else body.model).strip()
                 if body.api_key is not None:
                     key = body.api_key.strip()
+                elif body.use_default_key:
+                    key = (db.setting_fallback("llm_api_key").strip()
+                           if _same_llm(body.url, db.setting_fallback("llm_endpoint")) else "")
                 else:  # GET /settings never shows the saved key, so it's only ever sent where it's saved for
                     key = saved["llm_api_key"].strip() if _same_llm(body.url, saved["llm_endpoint"]) else ""
                 return {"ok": True, "message": services.check_llm(client, body.url, model, key)}

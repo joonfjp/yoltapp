@@ -332,15 +332,93 @@ def test_api_key_is_sent_to_highlightr(client, fake):
     assert 'name="llm_model"\r\n\r\nm1' in fake.highlightr_fields
 
 
-def test_env_override_locks_setting(client, monkeypatch):
-    monkeypatch.setenv("YOLT_HIGHLIGHTR_URL", "http://gpu-box:8000")
-    view = client.get("/api/v1/settings").json()
-    assert view["values"]["highlightr_url"] == "http://gpu-box:8000"
-    assert view["env_overrides"] == ["highlightr_url"]
-    locked = client.put("/api/v1/settings", json={"highlightr_url": "http://x:1"})
-    assert locked.status_code == 409
-    assert locked.json()["errors"] == [{"code": "locked", "pointer": "/highlightr_url",
-                                        "message": "`highlightr_url` is set by YOLT_HIGHLIGHTR_URL and can't be changed here."}]
+def test_saved_settings_override_environment_and_can_turn_off_optional_services(client, monkeypatch):
+    path = "/api/v1/settings"
+    monkeypatch.setenv("YOLT_EMBED_URL", "http://environment/v1/embeddings")
+    monkeypatch.setenv("YOLT_EMBED_MODEL", "environment-model")
+    monkeypatch.setenv("YOLT_YOUTUBE_CAPTIONS", "manual")
+    monkeypatch.setenv("YOLT_LLM_ENDPOINT", "http://llm/v1")
+    monkeypatch.setenv("YOLT_LLM_API_KEY", "sk-environment")
+    view = client.get(path).json()
+    assert view["values"]["embed_url"] == view["defaults"]["embed_url"] == "http://environment/v1/embeddings"
+    assert view["values"]["youtube_captions"] == "manual"
+    assert view["sources"]["embed_url"] == view["sources"]["llm_api_key"] == "environment"
+    assert view["env_overrides"] == []
+    assert "sk-environment" not in json.dumps(view)
+
+    response = client.put(path, json={"embed_url": "http://embeddings.example/v1/embeddings",
+                                      "embed_model": "saved-model", "youtube_captions": "off",
+                                      "llm_api_key": "sk-saved"})
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["values"]["embed_url"] == "http://embeddings.example/v1/embeddings"
+    assert saved["values"]["embed_model"] == "saved-model"
+    assert saved["values"]["youtube_captions"] == "off"
+    assert saved["sources"]["embed_url"] == saved["sources"]["llm_api_key"] == "saved"
+    assert "sk-saved" not in response.text
+
+    off = client.put(path, json={"embed_url": None, "llm_endpoint": None, "llm_api_key": None}).json()
+    assert off["values"]["embed_url"] == off["values"]["llm_endpoint"] == ""
+    assert off["sources"]["embed_url"] == off["sources"]["llm_api_key"] == "saved"
+    assert not off["secrets_configured"]
+
+    response = client.put(path, json={"embed_url": "", "embed_model": "", "youtube_captions": "",
+                                      "llm_api_key": ""})
+    assert response.status_code == 200, response.text
+    restored = response.json()
+    assert restored["values"]["embed_url"] == "http://environment/v1/embeddings"
+    assert restored["values"]["embed_model"] == "environment-model"
+    assert restored["values"]["youtube_captions"] == "manual"
+    assert restored["sources"]["embed_url"] == restored["sources"]["llm_api_key"] == "environment"
+    assert "llm_api_key" in restored["secrets_configured"]
+    assert "sk-environment" not in response.text
+
+
+def test_llm_key_default_test_only_sends_environment_key_to_its_endpoint(client, fake, monkeypatch):
+    monkeypatch.setenv("YOLT_LLM_ENDPOINT", "http://llm/v1")
+    monkeypatch.setenv("YOLT_LLM_API_KEY", "sk-environment")
+    client.put("/api/v1/settings", json={"llm_api_key": "sk-saved"})
+    def check(url):
+        return client.post("/api/v1/settings/test", json={"service": "llm", "url": url, "use_default_key": True})
+    assert check("http://llm/v1").json()["ok"]
+    assert fake.llm_requests[-1].headers["authorization"] == "Bearer sk-environment"
+    assert check("http://other/v1").json()["ok"]
+    assert "authorization" not in fake.llm_requests[-1].headers
+
+
+def test_saved_service_urls_override_environment_defaults(client, monkeypatch):
+    path = "/api/v1/settings"
+    original = client.get(path).json()
+    assert original["service_url_sources"] == {"parakeet_url": "default", "highlightr_url": "default"}
+
+    environment = {"parakeet_url": "http://gpu-box:5092", "highlightr_url": "http://gpu-box:8000"}
+    monkeypatch.setenv("YOLT_PARAKEET_URL", environment["parakeet_url"])
+    monkeypatch.setenv("YOLT_HIGHLIGHTR_URL", environment["highlightr_url"])
+    view = client.get(path).json()
+    assert view["env_overrides"] == []
+    assert view["service_url_sources"] == dict.fromkeys(environment, "environment")
+    for key, url in environment.items():
+        assert view["values"][key] == view["defaults"][key] == url
+
+    overrides = {"parakeet_url": "http://other-box:5092", "highlightr_url": environment["highlightr_url"]}
+    response = client.put(path, json=overrides)
+    assert response.status_code == 200, response.text
+    saved = response.json()
+    assert saved["service_url_sources"] == dict.fromkeys(overrides, "saved")
+    for key, url in overrides.items():
+        assert saved["values"][key] == url
+        assert saved["defaults"][key] == environment[key]
+
+    monkeypatch.setenv("YOLT_HIGHLIGHTR_URL", "http://new-box:8000")
+    monkeypatch.delenv("YOLT_PARAKEET_URL")
+    view = client.get(path).json()
+    assert {key: view["values"][key] for key in overrides} == overrides
+    response = client.put(path, json=dict.fromkeys(overrides, ""))
+    assert response.status_code == 200, response.text
+    cleared = response.json()
+    assert cleared["service_url_sources"] == {"parakeet_url": "default", "highlightr_url": "environment"}
+    assert cleared["values"]["parakeet_url"] == original["defaults"]["parakeet_url"]
+    assert cleared["values"]["highlightr_url"] == "http://new-box:8000"
 
 
 def test_cross_origin_writes_are_blocked(client):

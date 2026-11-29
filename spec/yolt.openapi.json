@@ -3161,7 +3161,7 @@
         ],
         "operationId": "updateSettings",
         "summary": "Change settings",
-        "description": "Omitted keys are unchanged; an empty string puts a key back to its default. Keys set by environment variables are read-only (`409 locked`).",
+        "description": "Omitted keys are unchanged. Saved settings take precedence over environment and built-in defaults. An empty string restores the fallback. For nullable settings, null saves an explicit empty value.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3199,9 +3199,6 @@
           },
           "415": {
             "$ref": "#/components/responses/UnsupportedMediaType"
-          },
-          "409": {
-            "$ref": "#/components/responses/Conflict"
           },
           "422": {
             "$ref": "#/components/responses/Invalid"
@@ -5154,7 +5151,9 @@
           "values",
           "defaults",
           "secrets_configured",
-          "env_overrides"
+          "sources",
+          "env_overrides",
+          "service_url_sources"
         ],
         "properties": {
           "values": {
@@ -5162,14 +5161,14 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "Effective values: a key with nothing saved is its default. Secrets are always blank. Only an environment variable set to empty makes a value empty."
+            "description": "Effective values. Secrets are always blank."
           },
           "defaults": {
             "type": "object",
             "additionalProperties": {
               "type": "string"
             },
-            "description": "What each key is when nothing is saved for it (the settings form shows these as placeholders)."
+            "description": "Environment or built-in defaults for editable fields. Secret values are omitted."
           },
           "secrets_configured": {
             "type": "array",
@@ -5177,12 +5176,29 @@
               "type": "string"
             }
           },
+          "sources": {
+            "type": "object",
+            "additionalProperties": { "type": "string", "enum": ["saved", "environment", "default"] },
+            "description": "Active source of each setting."
+          },
           "env_overrides": {
             "type": "array",
             "items": {
               "type": "string"
             },
-            "description": "Keys set by environment variables; they can't be changed here."
+            "deprecated": true,
+            "description": "Always empty. Settings can override environment defaults."
+          },
+          "service_url_sources": {
+            "deprecated": true,
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["parakeet_url", "highlightr_url"],
+            "properties": {
+              "parakeet_url": { "type": "string", "enum": ["saved", "environment", "default"] },
+              "highlightr_url": { "type": "string", "enum": ["saved", "environment", "default"] }
+            },
+            "description": "Active source of the Parakeet and Highlightr URLs."
           }
         }
       },
@@ -5199,6 +5215,7 @@
           "youtube_captions": {
             "type": "string",
             "enum": [
+              "",
               "any",
               "manual",
               "off"
@@ -5209,17 +5226,17 @@
             "type": "string"
           },
           "llm_endpoint": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "llm_model": {
-            "type": "string"
+            "type": ["string", "null"]
           },
           "llm_api_key": {
-            "type": "string",
-            "description": "Omit to keep, empty string to clear."
+            "type": ["string", "null"],
+            "description": "Omit to keep, use an empty string to restore the default, or null to turn off the key."
           },
           "embed_url": {
-            "type": "string",
+            "type": ["string", "null"],
             "description": "An OpenAI-compatible `/v1/embeddings` URL. Semantic search is off when this URL is empty (the default)."
           },
           "embed_model": {
@@ -5261,9 +5278,9 @@
             "description": "The shortest video a subscription check keeps, in minutes, 0 to 600 (default 30)."
           },
           "labs_disabled": {
-            "type": "string",
+            "type": ["string", "null"],
             "maxLength": 1000,
-            "description": "Labs to switch off, as a comma list of their IDs from `GET /labs` (`thread,foryou`). Empty switches every lab on."
+            "description": "Labs to switch off, as a comma list of their IDs from `GET /labs` (`thread,foryou`). Null switches every lab on."
           },
           "feed_mix": {
             "type": "string",
@@ -5299,7 +5316,11 @@
           },
           "api_key": {
             "type": "string",
-            "description": "`llm` only. Omit to use the saved key, empty string to send none."
+            "description": "`llm` only. Omit to use the effective key, empty string to send none."
+          },
+          "use_default_key": {
+            "type": "boolean",
+            "description": "`llm` only. Test the environment fallback key with its fallback endpoint, unless an API key was explicitly supplied."
           }
         }
       },

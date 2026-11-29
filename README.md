@@ -83,7 +83,7 @@ Then open **http://127.0.0.1:8485**, press **+ Youtube URL**, and paste a link.
 
 The first `make` writes `.env` and `.db-password` with a random password, builds the Yolt image, and starts Yolt, PostgreSQL, Parakeet, and Highlightr in the background. All four ports are published on localhost only. PostgreSQL keeps the catalogue in its Compose volume, and Yolt keeps thumbnails and retry audio in `./data`. Run `make stop` to stop Yolt.
 
-To customize a fresh setup before starting Yolt, copy [`.example.env`](.example.env) to `.env`, edit it, then run `make`. It fills in the missing database URL and uses the existing `.db-password` if present. If you invoke Compose directly, run `make .env` first to initialize the files. The localhost addresses for Parakeet and Highlightr map to the matching Compose services when Yolt runs in a container. To manage an address in **Settings** instead, comment out its variable in `.env` and run `make` again.
+To customize a fresh setup before starting Yolt, copy [`.example.env`](.example.env) to `.env`, edit it, then run `make`. It fills in the missing database URL and uses the existing `.db-password` if present. If you invoke Compose directly, run `make .env` first to initialize the files. Yolt maps the standard localhost addresses in `.env` to the corresponding Compose services. You can also set either URL in **Settings**.
 
 ## Using it
 
@@ -152,7 +152,7 @@ On **Subscriptions**, paste a channel link, an `@handle`, a `UC…` ID or a link
 
 ### Settings
 
-Settings are grouped as Subscriptions, Clips, TV, Transcription, Highlights · Highlightr, Search · Embeddings and Appearance. An empty field uses its default, shown in grey. **Appearance** switches to dark mode (or matches the system) and moves the nav to the left side, in this browser only. **Clear all**, at the bottom, deletes every episode, run and clip for a fresh start; subscriptions and settings stay.
+Settings are grouped as Subscriptions, Clips, TV, Transcription, Highlights · Highlightr, Search · Embeddings and Appearance. **Appearance** switches to dark mode (or matches the system) and moves the nav to the left side, in this browser only. **Clear all**, at the bottom, deletes every episode, run and clip for a fresh start; subscriptions and settings stay.
 
 ## The services
 
@@ -175,7 +175,7 @@ The **LLM endpoint** setting is used in two places. Yolt calls it to work out wh
 
 - If the endpoint in Settings is down, clipping fails, even if Highlightr's own LLM is fine.
 - By default Yolt leaves Highlightr on its own LLM. Automatic speaker inference is off, and you can add speakers by hand on an episode's page.
-- To turn off a saved override, clear the field in Settings or set `YOLT_LLM_ENDPOINT=` in `.env`.
+- Clear the LLM endpoint in Settings and save to turn it off. **Use default** restores the environment or built-in value.
 
 **Test** on the LLM sends it a real (tiny) request, so if your LLM charges per request, each press is a request.
 
@@ -245,7 +245,7 @@ What Yolt doesn't do:
 
 ### Environment variables
 
-Set these in `.env`. A service address set here overrides Settings and shows as locked there.
+For editable app settings, Yolt uses the saved value first, then the value from `.env`, then the built-in default. **Settings** shows the active values and keeps API keys masked. Choose **Use default** and press **Save** to remove an override. Clearing an optional endpoint and saving turns it off. Set deployment options such as ports, the database URL, and the data directory in `.env`.
 
 | variable | default | |
 |---|---|---|

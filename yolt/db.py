@@ -217,8 +217,10 @@ class Database:
     # --- settings ---------------------------------------------------------
 
     def settings(self) -> dict[str, str]:
-        """Effective settings: environment > saved value > default. Clearing a saved setting restores
-        its default, while an environment variable set to empty explicitly overrides it.
+        return self.settings_with_sources()[0]
+
+    def settings_with_sources(self) -> tuple[dict[str, str], dict[str, str]]:
+        """Effective settings and their sources, in order of saved, environment, then built-in.
 
         The saved rows are reused for SETTINGS_TTL seconds, so frequent reads cost one query. A read may take
         a pooled connection, so don't call this while holding one: API requests read Settings once, before
@@ -233,23 +235,33 @@ class Database:
                 self._saved = cached
         saved = cached[1]
         out = {}
+        sources = {}
         for key, spec in SETTINGS.items():
             env_value = os.environ.get(spec.env) if spec.env else None
-            out[key] = env_value if env_value is not None else saved.get(key) or self.defaults[key]
-        return out
+            if key in saved:
+                out[key], sources[key] = saved[key], "saved"
+            elif env_value is not None:
+                out[key], sources[key] = env_value, "environment"
+            else:
+                out[key], sources[key] = self.defaults[key], "default"
+        return out, sources
 
-    def env_overrides(self) -> set[str]:
-        return {k for k, s in SETTINGS.items() if s.env and os.environ.get(s.env) is not None}
+    def setting_fallback(self, key: str) -> str:
+        spec = SETTINGS[key]
+        if spec.env:
+            return os.environ.get(spec.env, self.defaults[key])
+        return self.defaults[key]
 
-    def save_settings(self, values: dict[str, str]) -> None:
+    def save_settings(self, values: dict[str, str | None]) -> None:
+        """Save overrides. None deletes an override and restores its fallback."""
         unknown = values.keys() - SETTINGS.keys()
         if unknown:
             raise KeyError(", ".join(sorted(unknown)))
         with self.connect() as conn, conn.cursor() as cur:
-            cleared = [k for k, v in values.items() if not v]  # back to the default
+            cleared = [k for k, v in values.items() if v is None]
             if cleared:
                 cur.execute("DELETE FROM settings WHERE key = ANY(%s)", (cleared,))
-            if kept := [(k, v) for k, v in values.items() if v]:
+            if kept := [(k, v) for k, v in values.items() if v is not None]:
                 cur.executemany(
                     "INSERT INTO settings (key, value) VALUES (%s, %s) "
                     "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
