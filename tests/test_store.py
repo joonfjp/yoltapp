@@ -1,6 +1,5 @@
 """What a run leaves in PostgreSQL, the run queue, and clip immutability."""
 
-import pathlib
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +13,9 @@ from psycopg.rows import dict_row
 from tests.support.contract import ContractClient
 from tests.support.fakes import SPOKEN, VIDEO, submit, wait_for
 from tests.support.seed import seed
-from yolt import ingest
-from yolt.db import MIGRATIONS_DIR, Database, DatabaseUnavailable, RunCancelled, migrate
+from yolt import ingest, word_blocks
+from yolt.db import SCHEMA_VERSION, Database, DatabaseUnavailable, RunCancelled, SchemaMismatch, create_schema
+from yolt.repo import episodes
 from yolt.server import create_app
 
 HOOK = "A strong hook in the first 3 seconds."
@@ -32,7 +32,10 @@ def test_a_run_stores_words_clips_quotes_and_passages(client, fake, database_url
     wait_for(client, run_id, "ready")
 
     [tv] = rows(database_url, "SELECT * FROM transcript_versions")
-    words = rows(database_url, "SELECT seq, word, start_ms, end_ms FROM transcript_words ORDER BY seq")
+    [block] = rows(database_url, "SELECT first_seq, last_seq FROM transcript_word_blocks")
+    assert block == {"first_seq": 1, "last_seq": 14}
+    with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        words = episodes.words(conn, tv["id"], 1, 14)
     assert tv["source"] == "parakeet" and tv["language"] == "en" and tv["duration_ms"] == 20000
     assert [w["seq"] for w in words] == list(range(1, 15)) and tv["word_count"] == 14
     assert tv["full_text"] == SPOKEN == " ".join(w["word"] for w in words)
@@ -70,6 +73,46 @@ def test_reclipping_reuses_the_transcript_and_keeps_earlier_clips(client, fake, 
     assert len(rows(database_url, "SELECT id FROM transcript_versions")) == 1
     assert len({r["transcript_version_id"] for r in rows(database_url, "SELECT * FROM runs")}) == 1
     assert fake.transcribe_calls == 1
+
+
+def test_word_blocks_read_back_exactly_and_bound_compilation_items(database_url):
+    """Words round-trip across a block boundary (odd timings, multi-word tokens), and a compilation item's
+    boundary words must exist: their block by foreign key, the word within it by trigger."""
+    words = [ingest.Word(seq, "two words 🦜" if seq == 256 else str(seq),
+                         2 if seq == 257 else seq * 100,
+                         2**33 if seq == 258 else seq * 100 + 40)
+             for seq in range(1, 260)]
+    with psycopg.connect(database_url, row_factory=dict_row) as conn:
+        episode = conn.execute("""
+            INSERT INTO episodes (platform, video_id, source_url) VALUES ('youtube', 'blocks', 'https://example.test')
+            RETURNING id
+        """).fetchone()["id"]
+        version = conn.execute("""
+            INSERT INTO transcript_versions (episode_id, source, timing_digest, word_count, full_text, punctuated)
+            VALUES (%s, 'parakeet', %s, %s, %s, false) RETURNING id
+        """, (episode, ingest.timing_digest(words), len(words), ingest.full_text(words))).fetchone()["id"]
+        word_blocks.save(conn, version, words)
+        run = conn.execute("""
+            INSERT INTO runs (episode_id, transcript_version_id) VALUES (%s, %s) RETURNING id
+        """, (episode, version)).fetchone()["id"]
+        clip = conn.execute("""
+            INSERT INTO clips (slug, run_id, rank, title, start_ms, end_ms, first_word_seq, last_word_seq)
+            VALUES ('blocks', %s, 1, 'Blocks', 1, 50000, 1, 259) RETURNING id
+        """, (run,)).fetchone()["id"]
+        revision = conn.execute("INSERT INTO compilations (title, revision) VALUES ('Blocks', 1) RETURNING id").fetchone()["id"]
+        conn.execute("""
+            INSERT INTO compilation_items
+            (compilation_id, position, clip_id, transcript_version_id, first_word_seq, last_word_seq, start_ms, end_ms)
+            VALUES (%s, 1, %s, %s, 256, 259, 10, 50000)
+        """, (revision, clip, version))
+        assert word_blocks.read_all(conn, version) == words
+        assert word_blocks.read_all(conn, version, before_ms=3) == [words[256]]
+        assert word_blocks.read_ranges(conn, [(version, 255, 259), (version, 256, 257), (version, 260, 300)]) == [
+            words[254:], words[255:257], [],
+        ]
+        for past_the_end in (260, 600):  # within the last block (the trigger); in no block (the foreign key)
+            with pytest.raises(psycopg.errors.ForeignKeyViolation), conn.transaction():
+                conn.execute("UPDATE compilation_items SET last_word_seq = %s", (past_the_end,))
 
 
 META = {"title": "Great Episode", "channel": "Some Pod", "duration_seconds": 20}
@@ -165,59 +208,35 @@ def test_restart_resumes_an_interrupted_run(fake, tmp_path, database_url):
         assert wait_for(ContractClient(client), run_id, "ready")["clip_count"] == 2
 
 
-def test_migrations_are_idempotent(database_url):
+def test_the_schema_is_created_in_an_empty_database_once(pg, database_url):
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
-        assert migrate(conn) == []
-    db = Database(database_url)
-    try:
-        assert db.schema_version() == len(list(MIGRATIONS_DIR.glob("*.sql")))
-    finally:
-        db.close()
+        assert create_schema(conn) is False  # already there: left as it is
+    with psycopg.connect(pg.create("schema_empty"), row_factory=dict_row) as conn:
+        assert create_schema(conn) is True
+        assert conn.execute("SELECT version FROM schema_version").fetchone() == {"version": SCHEMA_VERSION}
 
 
-def test_the_search_vector_migration_fills_in_stored_transcripts(database_url):
-    """0011 stores each transcript's tsvector for keyword search, computing it for transcripts already there."""
-    db = Database(database_url)
-    try:
-        seed(db, "aaaaaaaaaaa")
-    finally:
-        db.close()
-    with psycopg.connect(database_url, row_factory=dict_row) as conn:  # back to before 0011, the transcript kept
-        conn.execute("ALTER TABLE transcript_versions DROP COLUMN fts")  # and its index
-        conn.execute("CREATE INDEX transcript_versions_fts_idx ON transcript_versions "
-                     "USING gin (to_tsvector('english', full_text))")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 11")
+@pytest.mark.parametrize("made_by", ["older_yolt", "other_version"])
+def test_a_database_made_by_another_schema_is_refused_untouched(pg, made_by):
+    url = pg.create(f"schema_{made_by}")
+    with psycopg.connect(url, row_factory=dict_row) as conn:
+        if made_by == "older_yolt":  # numbered migrations, and no schema_version
+            conn.execute("CREATE TABLE schema_migrations (version integer PRIMARY KEY)")
+        else:
+            create_schema(conn)
+            conn.execute("UPDATE schema_version SET version = version + 1")
         conn.commit()
-        assert migrate(conn) == ["0011_transcript_search_vector"]
-        assert conn.execute("SELECT fts = to_tsvector('english', full_text) AS same, "
-                            "fts @@ websearch_to_tsquery('english', 'consciousness') AS found "
-                            "FROM transcript_versions").fetchall() == [{"same": True, "found": True}]
-        assert conn.execute("SELECT indexdef FROM pg_indexes WHERE indexname = 'transcript_versions_fts_idx'"
-                            ).fetchone()["indexdef"].endswith("USING gin (fts)")
+    with pytest.raises(SchemaMismatch, match="make db-reset"):
+        Database(url)
+    with psycopg.connect(url, row_factory=dict_row) as conn:
+        made = conn.execute("SELECT to_regclass('clips') IS NOT NULL AS clips, "
+                            "to_regclass('schema_migrations') IS NOT NULL AS old").fetchone()
+        assert made == ({"clips": False, "old": True} if made_by == "older_yolt" else {"clips": True, "old": False})
 
 
-def test_the_passage_search_vector_migration_fills_in_stored_passages(database_url):
-    """0017 stores each passage's tsvector for keyword search, computing it for passages already there."""
-    db = Database(database_url)
-    try:
-        seed(db, "aaaaaaaaaaa")
-    finally:
-        db.close()
-    with psycopg.connect(database_url, row_factory=dict_row) as conn:  # back to before 0017, the passages kept
-        conn.execute("ALTER TABLE passages DROP COLUMN fts")  # and its index
-        conn.execute("CREATE INDEX passages_fts_idx ON passages USING gin (to_tsvector('english', text))")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 17")
-        conn.commit()
-        assert migrate(conn) == ["0017_passage_search_vector"]
-        assert conn.execute("SELECT bool_and(fts = to_tsvector('english', text)) AS same, "
-                            "bool_or(fts @@ websearch_to_tsquery('english', 'consciousness')) AS found "
-                            "FROM passages").fetchone() == {"same": True, "found": True}
-        assert conn.execute("SELECT indexdef FROM pg_indexes WHERE indexname = 'passages_fts_idx'"
-                            ).fetchone()["indexdef"].endswith("USING gin (fts)")
-
-
-def test_the_inline_vectors_migration_moves_stored_vectors_into_their_rows(database_url):
-    """0018 keeps vectors in their rows instead of TOAST storage, moving the ones already stored there."""
+def test_vectors_are_halfvecs_kept_in_their_rows(database_url):
+    """A halfvec(1024) row is just over the ~2 KB TOAST threshold; STORAGE MAIN keeps the vector in its row, and
+    the lookup indexes hold the other columns, so counting what's embedded never reads the rows."""
     import random
 
     db = Database(database_url)
@@ -229,30 +248,19 @@ def test_the_inline_vectors_migration_moves_stored_vectors_into_their_rows(datab
     with psycopg.connect(database_url, row_factory=dict_row) as conn:
         clip_id = conn.execute("SELECT min(id) AS id FROM clips").fetchone()["id"]
         stored = [round(rng.uniform(-1, 1), 6) for _ in range(1024)]
-        # Back to before 0018: TOAST storage, with the vector stored out of its row.
-        for table in ("clip_vectors", "passage_vectors"):
-            conn.execute(f"ALTER TABLE {table} ALTER COLUMN embedding SET STORAGE EXTENDED")
-        conn.execute("INSERT INTO clip_vectors (clip_id, model_name, text_digest, embedding) "
-                     "VALUES (%s, 'm@1024', 'd', %s::real[]::vector)", (clip_id, stored))
-        conn.execute("DROP INDEX clip_vectors_lookup_idx")
-        conn.execute("DROP INDEX passage_vectors_lookup_idx")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 18")
-        conn.commit()
-
-        def toasted() -> int:
-            toast = conn.execute("SELECT reltoastrelid::regclass::text AS t FROM pg_class "
-                                 "WHERE oid = 'clip_vectors'::regclass").fetchone()["t"]
-            return conn.execute(f"SELECT count(*) AS n FROM {toast}").fetchone()["n"]
-
-        assert toasted() > 0
-        assert migrate(conn) == ["0018_inline_vectors"]
-        assert toasted() == 0
-        assert conn.execute("SELECT attrelid::regclass::text AS t, attstorage FROM pg_attribute WHERE attname = "
-                            "'embedding' AND attrelid IN ('clip_vectors'::regclass, 'passage_vectors'::regclass) "
-                            "ORDER BY 1").fetchall() == [{"t": "clip_vectors", "attstorage": "m"},
-                                                         {"t": "passage_vectors", "attstorage": "m"}]
-        assert conn.execute("SELECT embedding::real[] AS v FROM clip_vectors").fetchone()["v"] == pytest.approx(stored)
-        # The bookkeeping columns are in indexes, so counting what's embedded never reads the (now wide) rows.
+        conn.execute("INSERT INTO clip_vectors (clip_id, model_name, embedding) VALUES (%s, 'm@1024', %s::real[]::halfvec)",
+                     (clip_id, stored))
+        toast = conn.execute("SELECT reltoastrelid::regclass::text AS t FROM pg_class "
+                             "WHERE oid = 'clip_vectors'::regclass").fetchone()["t"]
+        assert conn.execute(f"SELECT count(*) AS n FROM {toast}").fetchone()["n"] == 0
+        assert conn.execute("SELECT attrelid::regclass::text AS t, format_type(atttypid, atttypmod) AS type, attstorage "
+                            "FROM pg_attribute WHERE attname = 'embedding' AND attrelid IN "
+                            "('clip_vectors'::regclass, 'passage_vectors'::regclass) ORDER BY 1").fetchall() == [
+            {"t": "clip_vectors", "type": "halfvec(1024)", "attstorage": "m"},
+            {"t": "passage_vectors", "type": "halfvec(1024)", "attstorage": "m"}]
+        # 16-bit floats: within a step (2^-11 below 1) of what was stored.
+        assert conn.execute("SELECT embedding::real[] AS v FROM clip_vectors").fetchone()["v"] == pytest.approx(
+            stored, abs=2 ** -11)
         assert {r["indexname"] for r in conn.execute("SELECT indexname FROM pg_indexes WHERE tablename IN "
                                                      "('clip_vectors', 'passage_vectors')")} >= {
             "clip_vectors_lookup_idx", "passage_vectors_lookup_idx"}
@@ -309,14 +317,3 @@ def test_fixing_the_embedding_settings_catches_up_without_waiting(client, fake, 
     while vector_counts(database_url) != (2, 2) and time.time() < deadline:
         time.sleep(0.05)
     assert vector_counts(database_url) == (2, 2)
-
-
-def test_the_punctuation_backfill_matches_the_python_rule(database_url):
-    """Migration 0006 classifies existing transcripts with SQL; it must agree with ingest.punctuated."""
-    sql = (pathlib.Path(__file__).resolve().parent.parent / "yolt" / "migrations" / "0006_punctuated.sql").read_text()
-    pattern = sql.split("w.word ~ '", 1)[1].split("')", 1)[0].replace("''", "'")
-    words = ["end.", 'end."', "end?)", "end!”", "end’.", "mid", "e.g", "Mr", "done.]"]
-    with psycopg.connect(database_url) as conn:
-        for word in words:
-            matched = conn.execute("SELECT %s ~ %s", (word, pattern)).fetchone()[0]
-            assert matched == bool(ingest.SENTENCE_END.search(word)), word

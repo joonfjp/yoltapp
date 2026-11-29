@@ -308,6 +308,23 @@ def test_an_input_the_server_rejects_is_skipped_not_retried_forever(catalogue, d
         db.close()
 
 
+def test_vectors_are_stored_at_unit_length(catalogue, database_url, server, rejected):
+    """Cosine ignores length, so a model's unnormalized vectors (here past halfvec's ±65504) are scaled, not refused."""
+    server.too_big.add("automation")
+    db = Database(database_url)
+    try:
+        done = embed.embed_pending(db, EmbeddingService(db.settings, server.client_factory()), limit=64)
+        assert (done.clips, done.passages) == (8, 8) and not rejected
+        with db.connect() as conn:
+            norms = [r["n"] for r in conn.execute("SELECT l2_norm(embedding) AS n FROM clip_vectors UNION ALL "
+                                                  "SELECT l2_norm(embedding) FROM passage_vectors")]
+            sent = conn.execute("SELECT halfvec_send('[0.5,-0.25,0.1]'::halfvec) AS v").fetchone()["v"]
+        assert len(norms) == 16 and norms == pytest.approx([1.0] * 16, abs=1e-3)
+        assert list(theme_repo.from_binary(sent)) == pytest.approx([0.5, -0.25, 0.1], abs=1e-4)  # how themes read them
+    finally:
+        db.close()
+
+
 def test_a_server_rejecting_every_input_backs_off(catalogue, database_url, server, rejected):
     server.rejects.update({"so", "the", "jobs", "machines", "nobody", "automation", "but", "that"})
     db = Database(database_url)
@@ -347,8 +364,8 @@ def test_all_zero_vectors_never_match_or_break_ranking(api, database_url, catalo
     """Cosine with a zero vector is NaN; nothing that ranks may return it (or 500)."""
     zero = "[" + ",".join(["0"] * 1024) + "]"
     with psycopg.connect(database_url) as conn:
-        conn.execute("UPDATE passage_vectors SET embedding = %s::vector", (zero,))
-        conn.execute("UPDATE clip_vectors SET embedding = %s::vector WHERE clip_id = "
+        conn.execute("UPDATE passage_vectors SET embedding = %s::halfvec", (zero,))
+        conn.execute("UPDATE clip_vectors SET embedding = %s::halfvec WHERE clip_id = "
                      "(SELECT min(clip_id) FROM clip_vectors)", (zero,))
     clip = api.get("/api/v1/clips?limit=50&sort=rank").json()["data"][-1]["id"]
     for query in ("q=jobs&search=semantic", "q=jobs&search=hybrid", f"like={clip}",

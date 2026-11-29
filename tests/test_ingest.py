@@ -70,12 +70,13 @@ def test_passages_cover_the_range_in_20s_chunks():
     long = words(*[(f"w{i}", i * 1000, i * 1000 + 900) for i in range(50)])
     chunks = ingest.passages(long, 3, 47)
     assert [(p.first_word_seq, p.last_word_seq) for p in chunks] == [(3, 22), (23, 42), (43, 47)]
-    assert chunks[0].text.startswith("w2 w3") and chunks[0].text_digest == ingest.sha256(chunks[0].text)
+    assert chunks[0].text.startswith("w2 w3")
 
 
 def test_build_clips():
     result = {"clips": [
-        {"rank": 2, "start_seconds": 3.0, "end_seconds": 4.2, "summary": "s", "title": "Second",
+        {"rank": 2, "start_seconds": 3.0, "end_seconds": 4.2, "summary": "s", "best_description": " ",
+         "title": "Second",
          "best_quotes": ["saw it", "never said"], "scores": {"overall": 0.5}},
         {"rank": 1, "clip_id": "clip_001", "start_seconds": 0, "end_seconds": 1.5, "title": "Plain title",
          "best_headline": "Headline", "summary": "plain", "best_description": "d"},
@@ -90,6 +91,8 @@ def test_build_clips():
     assert [(q.ordinal, q.text, q.first_word_seq, q.last_word_seq) for q in second.quotes] == [
         (1, "saw it", 7, 8), (2, "never said", None, None)]
     assert first.details["title"] == "Plain title"
+    assert "best_description" not in first.details  # it's the summary, which is stored once
+    assert second.details["best_description"] == " "  # a blank one isn't the summary, so it's kept
     assert first.slug != second.slug
 
 

@@ -14,20 +14,20 @@ from ..embeddings import MAX_QUERY_CHARS, EmbeddingService, EmbeddingUnavailable
 from ..problems import ApiProblem, ErrorList, FieldError, invalid
 from .common import iso
 
-# passages.fts is the stored to_tsvector('english', text) (migration 0017), so ranking doesn't re-tokenize.
+# passages.fts is the stored to_tsvector('english', text) (schema.sql), so ranking doesn't re-tokenize.
 KEYWORD_SQL = """SELECT p.clip_id, max(ts_rank_cd(p.fts, query)) AS relevance
     FROM passages p, websearch_to_tsquery('english', %(q)s) query
     WHERE p.fts @@ query
     GROUP BY p.clip_id"""
 
 # Cosine distance with an all-zero vector is NaN (which would sort first and can't be sent as JSON), so
-# zero vectors, stored or queried, never match. pgvector's vector_norm is immutable: the query's is computed once.
-NONZERO = "vector_norm({v}) > 0 AND vector_norm(%(qv)s::vector) > 0"
+# zero vectors, stored or queried, never match. pgvector's l2_norm is immutable: the query's is computed once.
+NONZERO = "l2_norm({v}) > 0 AND l2_norm(%(qv)s::halfvec) > 0"
 SIMILARITY_SQL = f"""SELECT clip_id, max(similarity) AS similarity FROM (
-        SELECT clip_id, 1 - (embedding <=> %(qv)s::vector) AS similarity
+        SELECT clip_id, 1 - (embedding <=> %(qv)s::halfvec) AS similarity
         FROM clip_vectors WHERE model_name = %(model)s AND {NONZERO.format(v="embedding")}
         UNION ALL
-        SELECT p.clip_id, 1 - (pv.embedding <=> %(qv)s::vector)
+        SELECT p.clip_id, 1 - (pv.embedding <=> %(qv)s::halfvec)
         FROM passage_vectors pv JOIN passages p ON p.id = pv.passage_id
         WHERE pv.model_name = %(model)s AND {NONZERO.format(v="pv.embedding")}
     ) s GROUP BY clip_id"""
@@ -144,7 +144,7 @@ def _centroid(conn: psycopg.Connection, like: list[int], model: str) -> str:
     if errors:
         raise invalid(errors)
     return conn.execute("SELECT avg(embedding)::text AS v FROM clip_vectors WHERE model_name = %s AND clip_id = ANY(%s)"
-                        " AND vector_norm(embedding) > 0", (model, like)).fetchone()["v"] or literal([0.0] * 1024)
+                        " AND l2_norm(embedding) > 0", (model, like)).fetchone()["v"] or literal([0.0] * 1024)
 
 
 def pairwise(conn: psycopg.Connection, clip_ids: list[int], model: str) -> dict[tuple[int, int], float]:
@@ -155,7 +155,7 @@ def pairwise(conn: psycopg.Connection, clip_ids: list[int], model: str) -> dict[
            FROM clip_vectors a JOIN clip_vectors b ON a.clip_id < b.clip_id
            WHERE a.model_name = %(m)s AND b.model_name = %(m)s
              AND a.clip_id = ANY(%(ids)s) AND b.clip_id = ANY(%(ids)s)
-             AND vector_norm(a.embedding) > 0 AND vector_norm(b.embedding) > 0""", {"m": model, "ids": clip_ids}):
+             AND l2_norm(a.embedding) > 0 AND l2_norm(b.embedding) > 0""", {"m": model, "ids": clip_ids}):
         out[(r["a"], r["b"])] = out[(r["b"], r["a"])] = float(r["s"])
     return out
 
@@ -168,7 +168,7 @@ def passages_for(conn: psycopg.Connection, ranking: Ranking, clip_ids: list[int]
     keyword = "p.fts @@ websearch_to_tsquery('english', %(q)s)" if ranking.mode == "hybrid" else "FALSE"
     rows = conn.execute(
         f"""SELECT p.clip_id, p.first_word_seq, p.last_word_seq, p.text, {keyword} AS keyword,
-                   1 - (pv.embedding <=> %(qv)s::vector) AS similarity
+                   1 - (pv.embedding <=> %(qv)s::halfvec) AS similarity
             FROM passages p
             LEFT JOIN passage_vectors pv ON pv.passage_id = p.id AND pv.model_name = %(model)s
                  AND {NONZERO.format(v="pv.embedding")}
@@ -188,15 +188,14 @@ def passages_for(conn: psycopg.Connection, ranking: Ranking, clip_ids: list[int]
 def coverage(conn: psycopg.Connection, service: EmbeddingService) -> dict:
     """What semantic search can see right now, for GET /."""
     model = service.model_name
-    # No clip vector is ever stale: clips never change once stored (so yolt/embed.py never re-embeds one).
+    # No vector is ever stale: clips and passages never change once stored (so yolt/embed.py never re-embeds one).
     r = conn.execute(
         f"""SELECT (SELECT count(*) FROM clips) AS clips_total,
                    (SELECT count(*) FROM clip_vectors WHERE model_name = %(m)s) AS clips_embedded,
                    0 AS clips_stale,
                    (SELECT count(*) FROM passages) AS passages_total,
                    (SELECT count(*) FROM passage_vectors WHERE model_name = %(m)s) AS passages_embedded,
-                   (SELECT count(*) FROM passage_vectors v JOIN passages p ON p.id = v.passage_id
-                     WHERE v.model_name = %(m)s AND v.text_digest <> p.text_digest) AS passages_stale,
+                   0 AS passages_stale,
                    (SELECT max(t) FROM (SELECT max(embedded_at) AS t FROM clip_vectors WHERE model_name = %(m)s
                                         UNION ALL
                                         SELECT max(embedded_at) FROM passage_vectors WHERE model_name = %(m)s) x)

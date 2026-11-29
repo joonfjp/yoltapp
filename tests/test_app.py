@@ -219,8 +219,8 @@ def test_embedding_failures_are_reported_until_they_recover(client, fake, databa
 
     # A clip with its own vector still waits for its passages' vectors.
     with psycopg.connect(database_url) as conn:
-        conn.execute("INSERT INTO clip_vectors (clip_id, model_name, text_digest, embedding) "
-                     "SELECT min(id), %s, 'x', %s::vector FROM clips", (down["model"], str([0.1] * 1024)))
+        conn.execute("INSERT INTO clip_vectors (clip_id, model_name, embedding) "
+                     "SELECT min(id), %s, %s::halfvec FROM clips", (down["model"], str([0.1] * 1024)))
     assert embeddings()["pending_clips"] == 2 and episode()["embedded_clip_count"] == 0
 
     fake.embeddings.down = False

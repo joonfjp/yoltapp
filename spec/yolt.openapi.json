@@ -3824,7 +3824,7 @@
           },
           "schema_version": {
             "type": "integer",
-            "description": "The newest applied database migration."
+            "description": "The version of the database schema (yolt/schema.sql) Yolt made this database with."
           },
           "queue": {
             "type": "object",
@@ -4568,7 +4568,7 @@
           },
           "details": {
             "type": "object",
-            "description": "Only with `include=details`: the raw Highlightr clip (scores, headlines, quotes, hashtags, category)."
+            "description": "Only with `include=details`: the raw Highlightr clip (scores, headlines, quotes, hashtags, category), without `best_description`, which is the clip's `summary`."
           },
           "usage": {
             "$ref": "#/components/schemas/Usage"

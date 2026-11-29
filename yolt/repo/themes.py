@@ -47,23 +47,23 @@ SORTS = {"-unused": lambda t: (-t["unused_count"], -t["clip_count"]),
          "coverage": lambda t: (t["coverage"]["compilation_count"], -t["unused_count"])}
 
 # Each clustered clip's vector: its nonzero passages' mean, else its own. A zero vector has no direction
-# (cosine with it is NaN), so it would only make a junk theme of its own. Sent as pgvector binary (vector_send).
-# Worked out clip by clip (an index lookup or two each), so no step ever sorts or hashes rows carrying 4 KB
+# (cosine with it is NaN), so it would only make a junk theme of its own. Sent as pgvector binary (halfvec_send).
+# Worked out clip by clip (an index lookup or two each), so no step ever sorts or hashes rows carrying 2 KB
 # vectors: grouped all at once they spilled to disk, ~2x slower on 24,000 clips. A clip's own vector is only
 # looked up when it has no passage vectors, and OFFSET 0 keeps the subquery from being merged into the outer
 # one, which would work each clip's vector out twice (once more for the WHERE).
 VECTORS_SQL = """
-SELECT clip_id, title, summary, episode_id, vector_send(v) AS v FROM (
+SELECT clip_id, title, summary, episode_id, halfvec_send(v) AS v FROM (
     SELECT c.id AS clip_id, c.title, c.summary, r.episode_id, COALESCE(
         (SELECT avg(pv.embedding) FROM passages p
            JOIN passage_vectors pv ON pv.passage_id = p.id AND pv.model_name = %(m)s
-          WHERE p.clip_id = c.id AND vector_norm(pv.embedding) > 0),
+          WHERE p.clip_id = c.id AND l2_norm(pv.embedding) > 0),
         (SELECT cv.embedding FROM clip_vectors cv
-          WHERE cv.clip_id = c.id AND cv.model_name = %(m)s AND vector_norm(cv.embedding) > 0)) AS v
+          WHERE cv.clip_id = c.id AND cv.model_name = %(m)s AND l2_norm(cv.embedding) > 0)) AS v
     FROM clips c JOIN runs r ON r.id = c.run_id
     OFFSET 0
 ) x
-WHERE vector_norm(v) > 0
+WHERE l2_norm(v) > 0
 ORDER BY clip_id"""
 
 # Changes whenever a vector the clustering reads does, without reading (or hashing) the vectors: rows
@@ -229,9 +229,9 @@ def members(conn: psycopg.Connection, service: EmbeddingService, theme_id: str) 
 
 
 def from_binary(data: bytes) -> np.ndarray:
-    """pgvector's binary form: dimension and a reserved int16, then big-endian float32s."""
+    """pgvector's halfvec binary form: dimension and a reserved int16, then big-endian float16s."""
     dim = int.from_bytes(data[:2], "big")
-    return np.frombuffer(data, dtype=">f4", count=dim, offset=4).astype(np.float64)
+    return np.frombuffer(data, dtype=">f2", count=dim, offset=4).astype(np.float64)
 
 
 # Every compilation's latest revision, with its compilation ID, title and the clips of its items.

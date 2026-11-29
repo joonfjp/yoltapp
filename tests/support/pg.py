@@ -2,7 +2,7 @@
 
 Listens on a Unix socket in a private temp dir only (listen_addresses=''), so
 nothing is reachable over the network; trust auth is confined to that socket.
-Each test gets its own database cloned from a migrated template.
+Each test gets its own database cloned from a template with the schema.
 """
 from __future__ import annotations
 

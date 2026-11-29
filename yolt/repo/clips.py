@@ -7,9 +7,10 @@ from typing import Any
 
 import psycopg
 
+from .. import word_blocks
 from ..domain import context as ctx
 from ..domain.diversity import cosine_scale, mmr
-from ..domain.segments import ClipWords, Word
+from ..domain.segments import ClipWords
 from ..problems import FieldError, bad_request, not_found
 from . import vectors
 from .common import CLIP_USAGE_SQL, LATEST_SQL, clip_links, episode_ref, iso, keyset_page, speakers_by_episode
@@ -276,25 +277,25 @@ def load_clips(conn: psycopg.Connection, ids: list[int], include: set[str], base
     if not clips:
         return clips
     found = [c["id"] for c in clips]
-    extra = {r["id"]: r for r in conn.execute(
-        """SELECT c.id, c.details,
-                  (SELECT string_agg(w.word, ' ' ORDER BY w.seq) FROM transcript_words w
-                    WHERE w.transcript_version_id = r.transcript_version_id
-                      AND w.seq BETWEEN c.first_word_seq AND c.last_word_seq) AS text
-           FROM clips c JOIN runs r ON r.id = c.run_id WHERE c.id = ANY(%s)""", (found,))}
+    rows = conn.execute(
+        """SELECT c.id, c.details, r.transcript_version_id, c.first_word_seq, c.last_word_seq
+           FROM clips c JOIN runs r ON r.id = c.run_id WHERE c.id = ANY(%s)""", (found,)).fetchall()
+    spans = word_blocks.read_ranges(conn, [(r["transcript_version_id"], r["first_word_seq"], r["last_word_seq"])
+                                           for r in rows])
+    extra = {r["id"]: (r["details"], " ".join(w.word for w in span)) for r, span in zip(rows, spans)}
     quotes = quotes_for(conn, found) if "quotes" in include else {}
     speakers = speakers_by_episode(conn, list({c["episode"]["id"] for c in clips})) if "speakers" in include else {}
     out = []
     for clip in clips:
-        row = extra[clip["id"]]
+        details, text = extra[clip["id"]]
         full = {**{k: v for k, v in clip.items() if k not in ("usage", "share_url", "thumbnail_url", "links")},
-                "text": row["text"] or ""}
+                "text": text}
         if "quotes" in include:
             full["quotes"] = quotes.get(clip["id"], [])
         if "speakers" in include:
             full["speakers"] = speakers.get(clip["episode"]["id"], [])
         if "details" in include:
-            full["details"] = row["details"]
+            full["details"] = details
         out.append({**full, **{k: clip[k] for k in ("usage", "share_url", "thumbnail_url", "links")}})
     return out
 
@@ -359,10 +360,9 @@ def clip_context(conn: psycopg.Connection, clip_id: int, before_words: int, afte
         raise not_found("Clip")
     first, last = row["first_word_seq"], row["last_word_seq"]
     parts = {"before": [], "clip": [], "after": []}
-    for w in conn.execute(
-        """SELECT seq, word FROM transcript_words WHERE transcript_version_id = %s AND seq BETWEEN %s AND %s
-           ORDER BY seq""", (row["transcript_id"], max(1, first - before_words), last + after_words)):
-        parts["before" if w["seq"] < first else "after" if w["seq"] > last else "clip"].append(w["word"])
+    [span] = word_blocks.read_ranges(conn, [(row["transcript_id"], first - before_words, last + after_words)])
+    for w in span:
+        parts["before" if w.seq < first else "after" if w.seq > last else "clip"].append(w.word)
     before, clip, after = (" ".join(parts[k]) for k in ("before", "clip", "after"))
     return {
         "clip_id": clip_id, "transcript_id": row["transcript_id"], "before": before, "clip": clip, "after": after,
@@ -383,19 +383,9 @@ def clip_words(conn: psycopg.Connection, clip_ids: list[int]) -> dict[int, ClipW
            FROM clips c JOIN runs r ON r.id = c.run_id WHERE c.id = ANY(%s) AND r.status = 'ready'""",
             (clip_ids,)):
         out[r["id"]] = ClipWords(r["id"], r["transcript_version_id"], r["first_word_seq"], r["last_word_seq"])
-    if not out:
-        return out
-    # The bounds go in as one list, so each clip's words are one index range scan. Joined through clips and
-    # runs instead, PostgreSQL scans the index by transcript alone and filters the range afterwards: every word
-    # of every clip's transcript (an 8-clip TV batch read 120,000 words to keep 800).
-    bounds = list(out.values())
-    for r in conn.execute(
-        """SELECT b.clip_id, w.seq, w.word, w.start_ms, w.end_ms
-           FROM unnest(%s::bigint[], %s::bigint[], %s::integer[], %s::integer[]) AS b(clip_id, tv, first, last)
-           JOIN transcript_words w ON w.transcript_version_id = b.tv AND w.seq BETWEEN b.first AND b.last""",
-            ([c.clip_id for c in bounds], [c.transcript_id for c in bounds], [c.first for c in bounds],
-             [c.last for c in bounds])):
-        out[r["clip_id"]].words[r["seq"]] = Word(r["seq"], r["word"], r["start_ms"], r["end_ms"])
+    spans = word_blocks.read_ranges(conn, [(c.transcript_id, c.first, c.last) for c in out.values()])
+    for clip, span in zip(out.values(), spans):
+        clip.words.update((w.seq, w) for w in span)
     return out
 
 

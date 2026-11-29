@@ -1,6 +1,5 @@
 """The catalogue API over seeded data: search, paging, transcripts, context, and the conventions."""
 
-import pathlib
 
 import psycopg
 import pytest
@@ -9,7 +8,7 @@ from fastapi.testclient import TestClient
 from tests.support.contract import ContractClient
 from tests.support.seed import TALKS, seed
 from yolt import api as api_module
-from yolt.db import PLATFORM, Database
+from yolt.db import PLATFORM, SCHEMA_VERSION, Database
 from yolt.domain import cursor as cursors
 from yolt.server import create_app
 
@@ -34,8 +33,7 @@ def problem(response, status):
 def test_service_info(seeded):
     api, _ = seeded
     info = api.get("/api/v1/").json()
-    migrations = len(list((pathlib.Path(api_module.__file__).parent / "migrations").glob("*.sql")))
-    assert (info["api_version"], info["schema_version"]) == (api_module.API_VERSION, migrations)
+    assert (info["api_version"], info["schema_version"]) == (api_module.API_VERSION, SCHEMA_VERSION)
     assert info["queue"] == {"queued": 0, "processing": 0}
     assert info["embeddings"]["model"] == "Qwen/Qwen3-Embedding-8B@1024"
     assert info["embeddings"]["vectors"]["clips"] == {"total": 8, "embedded": 0, "stale": 0}
@@ -115,6 +113,9 @@ def test_transcript_text_words_and_ranges(seeded):
     assert problem(api.get(f"/api/v1/transcripts/{tid}/words?first=1&last=9000"), 422)["errors"][0]["code"] == "word_span_too_large"
     count = meta["word_count"]
     assert problem(api.get(f"/api/v1/transcripts/{tid}/words?first={count}&last={count + 1}"), 422)[
+        "errors"][0]["code"] == "words_missing"
+    past_integer = 2**31 + 1
+    assert problem(api.get(f"/api/v1/transcripts/{tid}/words?first={past_integer}&last={past_integer}"), 422)[
         "errors"][0]["code"] == "words_missing"
     assert problem(api.get(f"/api/v1/transcripts/{tid}/words?first=1"), 400)["errors"][0]["parameter"] == "last"
 

@@ -1,4 +1,4 @@
-"""Embed clips and passages that have no vector from the current model, or whose text changed.
+"""Embed clips and passages that have no vector from the current model.
 
 The worker does this after every run and, when idle, catches up on anything left over (the
 embedding server was down, or the model changed). To do it all now:
@@ -22,32 +22,30 @@ from .embeddings import EmbeddingRejected, EmbeddingService, EmbeddingUnavailabl
 log = logging.getLogger("yolt.embed")
 BATCH_SIZE = 32
 
-# A clip is embedded as its title, summary and quotes; the digest is sha256 of that text.
+# A clip is embedded as its title, summary and quotes.
 CLIP_TEXT = """SELECT c.id, concat_ws(E'\\n', c.title, c.summary,
                       string_agg(q.quote_text, E'\\n' ORDER BY q.ordinal)) AS text
                FROM clips c LEFT JOIN clip_quotes q ON q.clip_id = c.id {where} GROUP BY c.id"""
-DIGEST = "encode(sha256(convert_to({text}, 'UTF8')), 'hex')"
-# Clips never change once stored, so a clip is pending only when it has no vector from this model; that
-# check is a cheap anti-join, and only the pending clips' text is built and hashed.
+# Clips and passages never change once stored, so one is pending only when it has no vector from this model;
+# that check is a cheap anti-join, and only the pending clips' text is built.
 PENDING_CLIPS = f"""WITH todo AS (
     SELECT c.id FROM clips c LEFT JOIN clip_vectors v ON v.clip_id = c.id
     WHERE (v.clip_id IS NULL OR v.model_name <> %(m)s) AND c.id <> ALL(%(skip)s::bigint[]) {{run}}
     ORDER BY c.id LIMIT %(limit)s)
-SELECT t.id, t.text, {DIGEST.format(text="t.text")} AS digest
-FROM ({CLIP_TEXT.format(where="WHERE c.id IN (SELECT id FROM todo)")}) t ORDER BY t.id"""
-PENDING_PASSAGES = """SELECT p.id, p.text, p.text_digest AS digest
+{CLIP_TEXT.format(where="WHERE c.id IN (SELECT id FROM todo)")} ORDER BY c.id"""
+PENDING_PASSAGES = """SELECT p.id, p.text
 FROM passages p LEFT JOIN passage_vectors v ON v.passage_id = p.id
-WHERE (v.passage_id IS NULL OR v.model_name <> %(m)s OR v.text_digest <> p.text_digest)
+WHERE (v.passage_id IS NULL OR v.model_name <> %(m)s)
     AND p.id <> ALL(%(skip)s::bigint[]) {where}
 ORDER BY p.id LIMIT %(limit)s"""
 # A clip `c` is searchable by meaning once it and all its passages have vectors from model %(m)s.
 EMBEDDED_CLIP = """(EXISTS (SELECT 1 FROM clip_vectors v WHERE v.clip_id = c.id AND v.model_name = %(m)s)
     AND NOT EXISTS (SELECT 1 FROM passages p LEFT JOIN passage_vectors pv
-                      ON pv.passage_id = p.id AND pv.model_name = %(m)s AND pv.text_digest = p.text_digest
+                      ON pv.passage_id = p.id AND pv.model_name = %(m)s
                     WHERE p.clip_id = c.id AND pv.passage_id IS NULL))"""
-UPSERT = """INSERT INTO {table} ({key}, model_name, text_digest, embedding) VALUES (%s, %s, %s, %s::vector)
-ON CONFLICT ({key}) DO UPDATE SET model_name = excluded.model_name, text_digest = excluded.text_digest,
-    embedding = excluded.embedding, embedded_at = now()"""
+UPSERT = """INSERT INTO {table} ({key}, model_name, embedding) VALUES (%s, %s, %s::halfvec)
+ON CONFLICT ({key}) DO UPDATE SET model_name = excluded.model_name, embedding = excluded.embedding,
+    embedded_at = now()"""
 
 # Inputs the embedding server rejected on their own (EmbeddingRejected), by (url, model, table, id), with
 # why. They're skipped so they can't hold up everything after them. Nothing in the database records them,
@@ -136,7 +134,7 @@ def _store(db, service, config, table, key, rows, model, on_batch) -> int:
             pairs = _one_by_one(service, config, table, batch)
         if pairs:
             with db.connect() as conn, conn.cursor() as cur:
-                cur.executemany(sql, [(r["id"], model, r["digest"], literal(v)) for r, v in pairs])
+                cur.executemany(sql, [(r["id"], model, literal(v)) for r, v in pairs])
         stored += len(pairs)
         on_batch(table, stored)
     return stored

@@ -191,6 +191,7 @@ The **LLM endpoint** setting is used in two places. Yolt calls it to work out wh
 | a TV clip is skipped as "won't play here" | the video's owner doesn't allow it to play on other sites | nothing; it's remembered in this browser. **Try N skipped videos again** brings them back |
 | the TV is silent | the browser held back sound until a click | click anywhere, or press M |
 | no speakers on an episode | the LLM couldn't be reached, or is turned off | add them on the episode's page; Yolt retries by itself every few minutes |
+| Yolt won't start: `… schema version …` or `… made by an older Yolt …` | the database was made by another version of Yolt's schema, and Yolt doesn't migrate databases | `make db-reset`, then `make`. It erases the catalogue, subscriptions and the Settings saved in the UI |
 
 ## How it works
 
@@ -233,6 +234,7 @@ What Yolt doesn't do:
 | `make stop` | stops the Yolt container |
 | `make dev` | runs Yolt on the host with live reload and starts PostgreSQL if needed |
 | `make db`, `make db-stop` | starts or stops PostgreSQL only |
+| `make db-reset` | after asking, erases the database (catalogue, subscriptions, the Settings saved in the UI) and the clip thumbnails, so the next start creates the current schema. Stop a `make dev` Yolt first |
 | `make services`, `make services-stop` | pulls and starts, or stops, local Parakeet and Highlightr |
 | `make services-pull` | pulls the published Parakeet and Highlightr images without starting them |
 | `make db-rotate-password` | gives the database a new random password. Run `make` again to apply it to the Yolt container |
@@ -301,7 +303,7 @@ For UI work with `make dev`, `make fake` starts placeholder services on the host
 ### Working on Yolt
 
 - Host development needs [uv](https://docs.astral.sh/uv/), ffmpeg, and Deno. Run `make stop` before switching to `make dev` on the same port. If you already have a host Yolt process running, stop it before starting containerized Yolt with `make`.
-- The schema changes in numbered files in `yolt/migrations`, applied in order when Yolt starts.
+- The schema is `yolt/schema.sql`, created when Yolt first starts on an empty database. There are no migrations: after changing it, bump `SCHEMA_VERSION` in `yolt/db.py` and run `make db-reset`. Yolt refuses to start on a database made by another version.
 - A full `make test` fails if any API operation in the spec has no test.
 - **Labs** are experimental features, each easy to remove: `yolt/labs/__init__.py` lists what to delete. **Thread** (an idea in, an ordered reel out) is hidden for now; **For you** is on the home page.
 - Only one Yolt server processes runs per database. A second one started on the same database serves the UI and the API but leaves the queue alone.

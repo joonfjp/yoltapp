@@ -36,7 +36,6 @@ class Passage:
     first_word_seq: int
     last_word_seq: int
     text: str
-    text_digest: str
 
 
 @dataclass
@@ -146,8 +145,7 @@ def passages(words: list[Word], first: int, last: int) -> list[Passage]:
         while end + 1 < len(span) and span[end + 1].end_ms - span[start].start_ms <= PASSAGE_MS:
             end += 1
         chunk = span[start:end + 1]
-        text = full_text(chunk)
-        out.append(Passage(chunk[0].seq, chunk[-1].seq, text, sha256(text)))
+        out.append(Passage(chunk[0].seq, chunk[-1].seq, full_text(chunk)))
         start = end + 1
     return out
 
@@ -156,8 +154,8 @@ def build_clips(result: dict, words: list[Word]) -> list[NewClip]:
     """Highlightr's ranked clips, anchored to the transcript's words.
 
     `title` and `summary` are Highlightr's polished headline and description, falling
-    back to its plain title and summary; the raw clip stays in `details`. Clips that
-    cover no words are dropped.
+    back to its plain title and summary; the raw clip stays in `details`, except its
+    best_description, which `summary` already holds. Clips that cover no words are dropped.
     """
     clips: list[NewClip] = []
     for raw in sorted(result.get("clips") or [], key=lambda c: c.get("rank") or 0):
@@ -173,19 +171,22 @@ def build_clips(result: dict, words: list[Word]) -> list[NewClip]:
                 found = quote_range(text, words, first, last)
                 quotes.append(Quote(len(quotes) + 1, text.strip(), *(found or (None, None))))
         title = str(raw.get("best_headline") or raw.get("title") or "").strip()
-        summary = raw.get("best_description") or raw.get("summary")
+        description, plain = raw.get("best_description"), raw.get("summary")
+        description = description.strip() if isinstance(description, str) else ""
+        summary = description or (plain.strip() if isinstance(plain, str) else "")
         clips.append(NewClip(
             slug=new_slug(),
             local_clip_id=raw.get("clip_id"),
             rank=int(raw.get("rank") or len(clips) + 1),
             title=title or f"Clip {len(clips) + 1}",
-            summary=summary.strip() if isinstance(summary, str) and summary.strip() else None,
+            summary=summary or None,
             start_ms=start,
             end_ms=end,
             first_word_seq=first,
             last_word_seq=last,
             overall_score=(raw.get("scores") or {}).get("overall"),
-            details=raw,
+            # The description used as the summary is stored there only; anything else stays as Highlightr sent it.
+            details={key: value for key, value in raw.items() if key != "best_description"} if description else raw,
             quotes=quotes,
             passages=passages(words, first, last),
         ))

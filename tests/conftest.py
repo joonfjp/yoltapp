@@ -6,7 +6,7 @@ from psycopg.rows import dict_row
 
 from tests.support.fakes import make_client, make_fake
 from tests.support.pg import TempPostgres
-from yolt.db import migrate
+from yolt.db import create_schema
 
 
 @pytest.fixture(scope="session")
@@ -17,16 +17,16 @@ def pg():
 
 
 @pytest.fixture(scope="session")
-def migrated_template(pg) -> str:
+def schema_template(pg) -> str:
     with psycopg.connect(pg.create("yolt_template"), row_factory=dict_row) as conn:
-        migrate(conn)
+        create_schema(conn)
     return "yolt_template"
 
 
 @pytest.fixture
-def database_url(pg, migrated_template) -> str:
-    """A fresh, fully migrated database for one test."""
-    return pg.clone(migrated_template)
+def database_url(pg, schema_template) -> str:
+    """A fresh database with the schema, for one test."""
+    return pg.clone(schema_template)
 
 
 @pytest.fixture

@@ -232,7 +232,7 @@ router = APIRouter(prefix=PREFIX,
 
 @router.get("/")
 def get_service(conn: Conn, embed: Embed):
-    version = conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()["v"]
+    version = conn.execute("SELECT version FROM schema_version").fetchone()["version"]
     return {"api_version": API_VERSION, "schema_version": version, "queue": runs_repo.queue_counts(conn),
             "embeddings": vector_repo.coverage(conn, embed)}
 
@@ -466,17 +466,15 @@ def get_transcript_srt(conn: Conn, transcript_id: int):
 
 @router.get("/transcripts/{transcript_id}/words")
 def list_words(conn: Conn, transcript_id: int, first: Annotated[int, Query(ge=1)], last: Annotated[int, Query(ge=1)]):
-    ep_repo.get_transcript(conn, transcript_id)
+    count = ep_repo.get_transcript(conn, transcript_id)["word_count"]
     errors = ErrorList()
     if last < first:
         errors.add("words_reversed", f"`last` ({last}) is before `first` ({first}).", parameter="last")
     elif last - first + 1 > MAX_WORD_SPAN:
         errors.add("word_span_too_large", f"A range can span at most {MAX_WORD_SPAN} words.", parameter="last")
     errors.raise_if_any()
-    words = ep_repo.words(conn, transcript_id, first, last)
+    words = ep_repo.words(conn, transcript_id, first, last) if last <= count else []
     if len(words) != last - first + 1:
-        count = conn.execute("SELECT word_count FROM transcript_versions WHERE id = %s",
-                             (transcript_id,)).fetchone()["word_count"]
         raise invalid([FieldError("words_missing", f"The transcript has {count} words; the range ends past it.",
                                   parameter="last")])
     return {"transcript_id": transcript_id, "words": words}
