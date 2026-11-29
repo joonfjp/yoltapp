@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := run
-.PHONY: run stop dev setup test fake db db-stop db-rotate-password services services-pull services-stop embed speakers .env
+.PHONY: run stop dev setup test fake db db-stop db-reset db-rotate-password services services-pull services-stop embed speakers .env
 
 # finch's docker context has no compose plugin; use finch's own.
 COMPOSE ?= $(shell [ "$$(docker context show 2>/dev/null)" = finch ] && echo finch compose || echo docker compose)
@@ -27,6 +27,18 @@ db: .env
 
 db-stop:
 	$(COMPOSE) stop db
+
+# Erase the database, and the clip thumbnails and retry audio in the data folder, so Yolt creates the current
+# schema when it next starts. Needed after a schema change: Yolt doesn't migrate databases. The catalogue,
+# subscriptions and the Settings saved in the UI all go; .env stays. Stop a host Yolt (make dev) first.
+db-reset: db
+	@printf 'Erase everything in the Yolt database? [y/N] ' && read answer && [ "$$answer" = y ] || \
+	  { echo "Nothing erased."; exit 1; }
+	$(COMPOSE) stop yolt
+	$(COMPOSE) exec -T db psql -q --single-transaction -v ON_ERROR_STOP=1 -U yolt -d yolt \
+	  -c 'DROP SCHEMA public CASCADE' -c 'CREATE SCHEMA public'
+	$(WITH_ENV) rm -f "$${YOLT_DATA_DIR:-./data}"/thumbs/*.jpg "$${YOLT_DATA_DIR:-./data}"/work/audio/*.mp3
+	@echo "Database erased. Start Yolt with make (or make dev) to create the schema."
 
 # Published RipeClips images; no source checkout or local build needed.
 services:

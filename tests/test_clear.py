@@ -11,7 +11,7 @@ from yolt import youtube
 from yolt.db import Database
 
 B = "/api/v1"
-KEPT_TABLES = {"settings", "schema_migrations", "podcasts", "subscriptions", "channel_videos", "embedding_status"}
+KEPT_TABLES = {"settings", "schema_version", "podcasts", "subscriptions", "channel_videos", "embedding_status"}
 
 
 def row_counts(database_url) -> dict[str, int]:

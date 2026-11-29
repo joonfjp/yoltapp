@@ -1,7 +1,8 @@
 """PostgreSQL storage: settings, the run queue, transcripts, and clips.
 
-The schema lives in yolt/migrations (numbered SQL files, applied in order at
-startup). Reads for the HTTP API join through runs -> episodes.
+The schema is yolt/schema.sql, created when Yolt first starts on an empty database. There are no
+migrations: a database made by another SCHEMA_VERSION is refused, and `make db-reset` starts it over.
+Reads for the HTTP API join through runs -> episodes.
 """
 
 from __future__ import annotations
@@ -20,10 +21,12 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool, PoolTimeout
 
+from . import word_blocks
 from .ingest import PASSAGE_VERSION, NewClip, Word, full_text, punctuated, timing_digest
 
-MIGRATIONS_DIR = Path(__file__).parent / "migrations"
-MIGRATION_LOCK = 0x594F4C54  # "YOLT": one migrator at a time
+SCHEMA_PATH = Path(__file__).parent / "schema.sql"
+SCHEMA_VERSION = 1  # bump with every change to schema.sql: a database made by another version is refused
+SCHEMA_LOCK = 0x594F4C54  # "YOLT": one schema creator at a time
 WORKER_LOCK = 0x594F4C57  # "YOLW": one worker per database
 MAX_INTERRUPTIONS = 3  # unexpected stops while processing a run (since its last Retry) before it fails instead
 INTERRUPTED_ERROR = (f"Yolt stopped unexpectedly {MAX_INTERRUPTIONS} times while working on this run "
@@ -36,6 +39,10 @@ MAX_SPEAKER_ATTEMPTS = 3  # unusable answers for one episode before it's left fo
 
 class DatabaseUnavailable(RuntimeError):
     pass
+
+
+class SchemaMismatch(DatabaseUnavailable):
+    """The database was made by another version of Yolt's schema, or holds tables that aren't Yolt's."""
 
 
 class RunCancelled(Exception):
@@ -131,22 +138,29 @@ def redact(url: str) -> str:
     return re.sub(r"(://[^:/@]+):[^@]*@", r"\1:***@", url)
 
 
-def migrate(conn: psycopg.Connection) -> list[str]:
-    """Apply any migrations not yet applied, in order. Returns their names."""
-    applied = []
+RESET_HINT = ("Yolt doesn't migrate databases: reset this one with `make db-reset` (which erases the catalogue, "
+              "subscriptions and the Settings saved in the UI), or set YOLT_DATABASE_URL to an empty database.")
+
+
+def create_schema(conn: psycopg.Connection) -> bool:
+    """Create the schema in an empty database. Returns whether it did: False if it's there already.
+
+    Raises SchemaMismatch if the database was made by another SCHEMA_VERSION or holds other tables."""
     with conn.transaction():
-        conn.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK,))
-        conn.execute("""CREATE TABLE IF NOT EXISTS schema_migrations (
-            version integer PRIMARY KEY, name text NOT NULL, applied_at timestamptz NOT NULL DEFAULT now())""")
-        done = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
-        for path in sorted(MIGRATIONS_DIR.glob("[0-9]*.sql")):
-            version = int(path.name.split("_", 1)[0])
-            if version in done:
-                continue
-            conn.execute(path.read_text())
-            conn.execute("INSERT INTO schema_migrations (version, name) VALUES (%s, %s)", (version, path.stem))
-            applied.append(path.stem)
-    return applied
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK,))
+        if conn.execute("SELECT to_regclass('schema_version') IS NOT NULL AS made").fetchone()["made"]:
+            row = conn.execute("SELECT version FROM schema_version").fetchone()
+            if row and row["version"] == SCHEMA_VERSION:
+                return False
+            raise SchemaMismatch(f"This database has Yolt's schema version {row and row['version']}, and this "
+                                 f"Yolt needs version {SCHEMA_VERSION}. {RESET_HINT}")
+        if conn.execute("SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = current_schema()) AS used"
+                        ).fetchone()["used"]:
+            raise SchemaMismatch(f"This database has tables but no schema version: it was made by an older Yolt "
+                                 f"(or isn't Yolt's). {RESET_HINT}")
+        conn.execute(SCHEMA_PATH.read_text())
+        conn.execute("INSERT INTO schema_version (version) VALUES (%s)", (SCHEMA_VERSION,))
+    return True
 
 
 class Database:
@@ -158,8 +172,12 @@ class Database:
         self._saved: tuple[float, dict[str, str]] | None = None  # (read at, settings rows)
         self._saved_lock = threading.Lock()
         self.open()
-        with self.connect() as conn:
-            migrate(conn)
+        try:
+            with self.connect() as conn:
+                create_schema(conn)
+        except Exception:  # e.g. SchemaMismatch: nothing will use this pool
+            self.close()
+            raise
 
     def open(self) -> None:
         """Connect, unless already connected. A closed Database can be opened again."""
@@ -196,15 +214,13 @@ class Database:
         with self.pool.connection() as conn:
             yield conn
 
-    def schema_version(self) -> int:
-        with self.connect() as conn:
-            return conn.execute("SELECT max(version) AS v FROM schema_migrations").fetchone()["v"]
-
     # --- settings ---------------------------------------------------------
 
     def settings(self) -> dict[str, str]:
-        """Effective settings: environment > saved value > default. Clearing a saved setting restores
-        its default, while an environment variable set to empty explicitly overrides it.
+        return self.settings_with_sources()[0]
+
+    def settings_with_sources(self) -> tuple[dict[str, str], dict[str, str]]:
+        """Effective settings and their sources, in order of saved, environment, then built-in.
 
         The saved rows are reused for SETTINGS_TTL seconds, so frequent reads cost one query. A read may take
         a pooled connection, so don't call this while holding one: API requests read Settings once, before
@@ -219,23 +235,33 @@ class Database:
                 self._saved = cached
         saved = cached[1]
         out = {}
+        sources = {}
         for key, spec in SETTINGS.items():
             env_value = os.environ.get(spec.env) if spec.env else None
-            out[key] = env_value if env_value is not None else saved.get(key) or self.defaults[key]
-        return out
+            if key in saved:
+                out[key], sources[key] = saved[key], "saved"
+            elif env_value is not None:
+                out[key], sources[key] = env_value, "environment"
+            else:
+                out[key], sources[key] = self.defaults[key], "default"
+        return out, sources
 
-    def env_overrides(self) -> set[str]:
-        return {k for k, s in SETTINGS.items() if s.env and os.environ.get(s.env) is not None}
+    def setting_fallback(self, key: str) -> str:
+        spec = SETTINGS[key]
+        if spec.env:
+            return os.environ.get(spec.env, self.defaults[key])
+        return self.defaults[key]
 
-    def save_settings(self, values: dict[str, str]) -> None:
+    def save_settings(self, values: dict[str, str | None]) -> None:
+        """Save overrides. None deletes an override and restores its fallback."""
         unknown = values.keys() - SETTINGS.keys()
         if unknown:
             raise KeyError(", ".join(sorted(unknown)))
         with self.connect() as conn, conn.cursor() as cur:
-            cleared = [k for k, v in values.items() if not v]  # back to the default
+            cleared = [k for k, v in values.items() if v is None]
             if cleared:
                 cur.execute("DELETE FROM settings WHERE key = ANY(%s)", (cleared,))
-            if kept := [(k, v) for k, v in values.items() if v]:
+            if kept := [(k, v) for k, v in values.items() if v is not None]:
                 cur.executemany(
                     "INSERT INTO settings (key, value) VALUES (%s, %s) "
                     "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -307,7 +333,7 @@ class Database:
     # A table added later that references one of these makes the TRUNCATE fail until it's listed here.
     CLEARED_TABLES = ("feed_plays", "clip_vectors", "passage_vectors", "passages", "clip_quotes",
                       "compilation_render_positions", "compilation_renders", "compilation_items", "compilations",
-                      "clips", "episode_speakers", "speakers", "runs", "transcript_words", "transcript_versions",
+                      "clips", "episode_speakers", "speakers", "runs", "transcript_word_blocks", "transcript_versions",
                       "episodes")
     CLEAR_LOCK_TIMEOUT = "5s"  # waiting longer than this for a busy table answers 409 instead
 
@@ -480,22 +506,13 @@ class Database:
                     (episode_id, digest),
                 ).fetchone()["id"]
             version_id = row["id"]
-            with conn.cursor() as cur, cur.copy(
-                "COPY transcript_words (transcript_version_id, seq, word, start_ms, end_ms) FROM STDIN"
-            ) as copy:
-                for w in words:
-                    copy.write_row((version_id, w.seq, w.word, w.start_ms, w.end_ms))
+            word_blocks.save(conn, version_id, words)
         return version_id
 
     def words(self, version_id: int, before_ms: int | None = None) -> list[Word]:
         """A transcript's words; only those starting before `before_ms` if given (its opening)."""
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT seq, word, start_ms, end_ms FROM transcript_words "
-                "WHERE transcript_version_id = %s AND (%s::integer IS NULL OR start_ms < %s) ORDER BY seq",
-                (version_id, before_ms, before_ms),
-            ).fetchall()
-        return [Word(**r) for r in rows]
+            return word_blocks.read_all(conn, version_id, before_ms)
 
     # --- clips ------------------------------------------------------------
 
@@ -528,8 +545,8 @@ class Database:
                     )
                     cur.executemany(
                         "INSERT INTO passages (clip_id, segmentation_version, first_word_seq, last_word_seq, "
-                        "text, text_digest) VALUES (%s, %s, %s, %s, %s, %s)",
-                        [(clip_id, PASSAGE_VERSION, p.first_word_seq, p.last_word_seq, p.text, p.text_digest)
+                        "text) VALUES (%s, %s, %s, %s, %s)",
+                        [(clip_id, PASSAGE_VERSION, p.first_word_seq, p.last_word_seq, p.text)
                          for p in clip.passages],
                     )
             conn.execute(

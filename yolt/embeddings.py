@@ -17,7 +17,7 @@ from collections.abc import Callable
 import httpx
 
 DEFAULT_MODEL = "Qwen/Qwen3-Embedding-8B"
-DIMENSIONS = 1024  # clip_vectors.embedding and passage_vectors.embedding are vector(1024)
+DIMENSIONS = 1024  # clip_vectors.embedding and passage_vectors.embedding are halfvec(1024)
 QUERY_INSTRUCTION = "Given a search query, retrieve podcast clips relevant to the query"
 MAX_QUERY_CHARS = 300  # each new query costs a GPU call
 CACHE_SIZE = 1024
@@ -46,12 +46,19 @@ def query_text(q: str) -> str:
 
 
 def literal(vector: list[float]) -> str:
-    """pgvector's text form, passed as a parameter and cast with ::vector."""
+    """pgvector's text form, passed as a parameter and cast with ::halfvec."""
     return json.dumps(vector)
 
 
 def _finite(x) -> bool:
     return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def unit(vector: list[float]) -> list[float]:
+    """The vector at length 1, which cosine similarity ignores, so any model's components fit a halfvec (±65504)
+    at full precision. An all-zero vector stays zero; it never matches anything."""
+    norm = math.hypot(*vector)
+    return [x / norm for x in vector] if norm else vector
 
 
 class EmbeddingService:
@@ -112,7 +119,7 @@ class EmbeddingService:
             raise EmbeddingRejected(f"The embedding server didn't return {DIMENSIONS}-dimension vectors.")
         if not all(_finite(x) for v in vectors for x in v):  # NaN can't be stored, and json.loads accepts it
             raise EmbeddingRejected("The embedding server returned a vector that isn't all finite numbers.")
-        return vectors
+        return [unit(v) for v in vectors]
 
     def query(self, q: str) -> list[float]:
         url, model = config = self.config()

@@ -9,6 +9,7 @@ from __future__ import annotations
 import psycopg
 from psycopg.types.json import Jsonb
 
+from .. import word_blocks
 from ..domain import diff as diffs
 from ..domain.segments import Resolved, check_overlaps, resolve
 from ..problems import ApiProblem, ErrorList, FieldError, invalid, not_found, pointer
@@ -89,7 +90,7 @@ VECTORS_SQL = f"""
 SELECT r.compilation_id, r.id AS latest_id, r.title, avg(v.embedding) AS embedding
 FROM ({REVISIONS}) r
 JOIN compilation_items ci ON ci.compilation_id = r.id
-JOIN clip_vectors v ON v.clip_id = ci.clip_id AND v.model_name = %(model)s AND vector_norm(v.embedding) > 0
+JOIN clip_vectors v ON v.clip_id = ci.clip_id AND v.model_name = %(model)s AND l2_norm(v.embedding) > 0
 WHERE r.id = r.latest_id
 GROUP BY r.compilation_id, r.id, r.title"""
 
@@ -102,10 +103,10 @@ def list_compilations(conn: psycopg.Connection, *, q: str | None, clip_id: int |
                    if clip_id is not None else "TRUE")
     if ranking is not None:
         params.update(model=ranking.model, min_sim=ranking.min_similarity, search="semantic")
-        cut = "AND 1 - (x.embedding <=> %(qv)s::vector) >= %(min_sim)s" if ranking.min_similarity is not None else ""
-        sql = f"""SELECT x.latest_id, x.compilation_id AS _id, (1 - (x.embedding <=> %(qv)s::vector))::double precision AS _k
+        cut = "AND 1 - (x.embedding <=> %(qv)s::halfvec) >= %(min_sim)s" if ranking.min_similarity is not None else ""
+        sql = f"""SELECT x.latest_id, x.compilation_id AS _id, (1 - (x.embedding <=> %(qv)s::halfvec))::double precision AS _k
                   FROM ({VECTORS_SQL}) x WHERE {clip_filter.format(rev='x.latest_id')} {cut}
-                    AND vector_norm(x.embedding) > 0 AND vector_norm(%(qv)s::vector) > 0"""
+                    AND l2_norm(x.embedding) > 0 AND l2_norm(%(qv)s::halfvec) > 0"""
         filters = dict(params)
         params["qv"] = ranking.vector
     else:
@@ -142,10 +143,7 @@ def items(conn: psycopg.Connection, revision_id: int, include: set[str]) -> list
         """SELECT ci."position", ci.clip_id, ci.transcript_version_id, ci.first_word_seq, ci.last_word_seq,
                   ci.start_ms, ci.end_ms, c.title AS clip_title, c.first_word_seq AS clip_first, c.last_word_seq AS clip_last,
                   e.id AS episode_id, e.title AS episode_title, e.published_at, p.name AS podcast,
-                  e.platform, e.video_id, e.source_url,
-                  (SELECT string_agg(w.word, ' ' ORDER BY w.seq) FROM transcript_words w
-                    WHERE w.transcript_version_id = ci.transcript_version_id
-                      AND w.seq BETWEEN ci.first_word_seq AND ci.last_word_seq) AS text
+                  e.platform, e.video_id, e.source_url
            FROM compilation_items ci
            JOIN clips c ON c.id = ci.clip_id
            JOIN runs r ON r.id = c.run_id
@@ -153,23 +151,16 @@ def items(conn: psycopg.Connection, revision_id: int, include: set[str]) -> list
            LEFT JOIN podcasts p ON p.id = e.podcast_id
            WHERE ci.compilation_id = %s ORDER BY ci."position\"""", (revision_id,)).fetchall()
     speakers = speakers_by_episode(conn, list({r["episode_id"] for r in rows})) if "speakers" in include else {}
-    captions: dict[int, list[dict]] = {}
-    if "captions" in include:
-        for w in conn.execute(
-            """SELECT ci."position", w.word, w.start_ms - ci.start_ms AS at_ms, w.end_ms - ci.start_ms AS until_ms
-               FROM compilation_items ci JOIN transcript_words w ON w.transcript_version_id = ci.transcript_version_id
-                AND w.seq BETWEEN ci.first_word_seq AND ci.last_word_seq
-               WHERE ci.compilation_id = %s ORDER BY ci."position", w.seq""", (revision_id,)):
-            captions.setdefault(w["position"], []).append(
-                {"word": w["word"], "at_ms": int(w["at_ms"]), "until_ms": int(w["until_ms"])})
+    spans = word_blocks.read_ranges(conn, [(r["transcript_version_id"], r["first_word_seq"], r["last_word_seq"])
+                                           for r in rows])
     out = []
-    for r in rows:
+    for r, span in zip(rows, spans):
         item = {
             "position": r["position"], "clip_id": r["clip_id"], "clip_title": r["clip_title"],
             "transcript_id": r["transcript_version_id"],
             "words": {"first": r["first_word_seq"], "last": r["last_word_seq"]},
             "time": {"start_ms": r["start_ms"], "end_ms": r["end_ms"]},
-            "duration_ms": r["end_ms"] - r["start_ms"], "text": r["text"] or "",
+            "duration_ms": r["end_ms"] - r["start_ms"], "text": " ".join(w.word for w in span),
             "is_whole_clip": (r["first_word_seq"], r["last_word_seq"]) == (r["clip_first"], r["clip_last"]),
             "episode": episode_ref(r),
             "source": {"platform": r["platform"], "video_id": r["video_id"], "url": r["source_url"]},
@@ -177,7 +168,8 @@ def items(conn: psycopg.Connection, revision_id: int, include: set[str]) -> list
         if "speakers" in include:
             item["speakers"] = speakers.get(r["episode_id"], [])
         if "captions" in include:
-            item["captions"] = captions.get(r["position"], [])
+            item["captions"] = [{"word": w.word, "at_ms": w.start_ms - r["start_ms"],
+                                 "until_ms": w.end_ms - r["start_ms"]} for w in span]
         out.append(item)
     return out
 

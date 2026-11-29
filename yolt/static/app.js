@@ -1438,23 +1438,27 @@ const FIELDS = {
   feed_mix: 'Mix by clip age',
 };
 
-// What a field shows: empty when it's at its default, which is the placeholder (an empty field saves as
-// "use the default"). A field set by an environment variable shows that value, locked.
-function shown(key, config) {
-  const value = config.values[key];
-  return config.env_overrides.includes(key) || value !== config.defaults[key] ? value : '';
-}
+const OPTIONAL_SETTINGS = new Set(['llm_endpoint', 'llm_model', 'embed_url']);
+const DEFAULT_LABEL = 'Use default';
 
 function field(key, config, { type = 'text', test = null, placeholder = '' } = {}) {
-  const locked = config.env_overrides.includes(key);
   const secret = key === 'llm_api_key';
-  const value = secret ? '' : shown(key, config);
-  const hint = secret && config.secrets_configured.includes(key) ? 'Saved — enter a new key to replace'
-    : (!secret && config.defaults[key]) || placeholder;
+  const value = secret ? '' : config.values[key];
+  const configured = secret && config.secrets_configured.includes(key);
+  const hint = configured ? 'Configured · enter a new key to replace'
+    : (OPTIONAL_SETTINGS.has(key) ? placeholder : config.defaults[key]) || placeholder;
+  const source = config.sources[key];
+  const reset = source === 'saved'
+    ? `<button type="button" class="link-button" data-reset-setting="${key}" aria-label="Use default for ${FIELDS[key]}">${DEFAULT_LABEL}</button>`
+    : '';
+  const turnOff = configured
+    ? '<button type="button" class="link-button" data-disable-key>Turn off API key</button>'
+    : '';
   const input = `<input id="f-${key}" name="${key}" type="${type}" value="${esc(value)}" spellcheck="false"
-    autocomplete="off" placeholder="${esc(hint)}" ${locked ? 'disabled' : ''}>`;
+    autocomplete="off" placeholder="${esc(hint)}">`;
   return `<div class="field">
-    <span class="label-row"><label for="f-${key}">${FIELDS[key]}</label>${locked ? '<span class="lock">Environment override</span>' : ''}
+    <span class="label-row"><label for="f-${key}">${FIELDS[key]}</label>
+      ${source === 'environment' ? '<span>Environment default</span>' : ''}${reset}${turnOff}
       ${test ? `<span class="result" id="r-${test}" role="status"></span>` : ''}</span>
     ${test ? `<span class="row">${input}<button type="button" class="box-button small" data-test="${test}"
       aria-label="Test ${esc(FIELDS[key])}">Test</button></span>` : input}
@@ -1468,11 +1472,12 @@ const CAPTION_OPTIONS = [
 ];
 
 function selectField(key, config, options) {
-  const locked = config.env_overrides.includes(key);
-  const value = config.values[key];
+  const value = config.sources[key] === 'saved' ? config.values[key] : '';
+  const fallback = config.defaults[key];
+  const defaultLabel = options.find(([option]) => option === fallback)?.[1] || fallback;
   return `<label class="field" for="f-${key}">
-    <span class="label-row"><span>${FIELDS[key]}</span>${locked ? '<span class="lock">Environment override</span>' : ''}</span>
-    <select id="f-${key}" name="${key}" ${locked ? 'disabled' : ''}>${options.map(([v, label]) =>
+    <span class="label-row"><span>${FIELDS[key]}</span></span>
+    <select id="f-${key}" name="${key}">${[['', `${DEFAULT_LABEL} (${defaultLabel})`], ...options].map(([v, label]) =>
     `<option value="${v}" ${v === value ? 'selected' : ''}>${esc(label)}</option>`).join('')}</select>
   </label>`;
 }
@@ -1548,10 +1553,10 @@ async function clearAll(event) {
 async function showSettings() {
   const config = await api('/settings');
   if (state.view.name !== 'settings') return;
-  const hasKey = config.secrets_configured.includes('llm_api_key');
   main.innerHTML = `<form class="settings" id="settings-form" novalidate>
     <h1>Settings</h1>
-    <p class="hint">An empty field uses its default, shown in grey.</p>
+    <p class="hint">Settings shows the active values. Use default restores the environment or built-in value.
+      Clear an optional endpoint to turn it off.</p>
     <fieldset><legend>Subscriptions</legend>
       <div class="trio">
         ${field('subscription_check_hours', config, { type: 'number' })}
@@ -1573,7 +1578,7 @@ async function showSettings() {
       <label class="field instructions-field" for="f-clip_instructions">
         <span class="label-row"><span>${FIELDS.clip_instructions}</span></span>
         <textarea id="f-clip_instructions" name="clip_instructions" rows="3" maxlength="1000"
-          placeholder="${esc(config.defaults.clip_instructions)}">${esc(shown('clip_instructions', config))}</textarea>
+          placeholder="${esc(config.defaults.clip_instructions)}">${esc(config.values.clip_instructions)}</textarea>
       </label>
       <p class="hint">Sent to Highlightr as its "preferred style" when picking and ranking clips.
         You can override it per link.</p>
@@ -1595,7 +1600,6 @@ async function showSettings() {
       ${field('llm_endpoint', config, { type: 'url', test: 'llm' })}
       ${field('llm_model', config, { placeholder: "The endpoint's default model" })}
       ${field('llm_api_key', config, { type: 'password', placeholder: 'Optional' })}
-      ${hasKey ? '<label class="field"><span class="label-row"><span><input type="checkbox" id="clear-key"> Remove saved API key</span></span></label>' : ''}
     </fieldset>
     <fieldset><legend>Search · Embeddings</legend>
       ${field('embed_url', config, { type: 'url', test: 'embeddings' })}
@@ -1639,19 +1643,31 @@ async function showSettings() {
   form.elements.color_mode.addEventListener('change', (event) => setColorMode(event.target.value));
   form.elements.nav_layout.addEventListener('change', (event) => setNavLayout(event.target.value));
   $('#clear-all').addEventListener('click', clearAll);
+  form.addEventListener('input', (event) => {
+    delete event.target.dataset.settingAction;
+    $('#settings-status').textContent = '';
+  });
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const status = $('#settings-status');
     const update = {};
     for (const key of Object.keys(FIELDS)) {
       const input = form.elements[key];
-      if (!input || input.disabled) continue;
-      if (key === 'llm_api_key') {
-        if ($('#clear-key')?.checked) update[key] = '';
-        else if (input.value.trim()) update[key] = input.value.trim();
+      if (!input) continue;
+      const value = input.value.trim();
+      if (input.dataset.settingAction === 'default') {
+        update[key] = '';
         continue;
       }
-      update[key] = input.value.trim();
+      if (key === 'llm_api_key') {
+        if (input.dataset.settingAction === 'off') update[key] = null;
+        else if (value) update[key] = value;
+        continue;
+      }
+      const initial = key === 'youtube_captions' && config.sources[key] !== 'saved' ? '' : config.values[key];
+      if (value !== initial.trim()) {
+        update[key] = !value && OPTIONAL_SETTINGS.has(key) && config.defaults[key] ? null : value;
+      }
     }
     $('#save-settings').disabled = true;
     status.textContent = 'Saving…';
@@ -1667,6 +1683,16 @@ async function showSettings() {
   });
 
   form.addEventListener('click', async (event) => {
+    const reset = event.target.closest('[data-reset-setting]');
+    const turnOff = event.target.closest('[data-disable-key]');
+    if (reset || turnOff) {
+      const key = reset ? reset.dataset.resetSetting : 'llm_api_key';
+      const input = form.elements[key];
+      input.dataset.settingAction = reset ? 'default' : 'off';
+      input.value = reset ? config.defaults[key] ?? '' : '';
+      $('#settings-status').textContent = 'Press Save to apply.';
+      return;
+    }
     const button = event.target.closest('[data-test]');
     if (!button) return;
     const service = button.dataset.test;
@@ -1674,17 +1700,18 @@ async function showSettings() {
     result.className = 'result';
     result.textContent = 'Testing…';
     button.disabled = true;
-    // An empty field means its default, so that's what gets tested.
-    const value = (key) => form.elements[key].value.trim() || config.defaults[key];
+    const value = (key) => form.elements[key].value.trim()
+      || (OPTIONAL_SETTINGS.has(key) ? '' : config.defaults[key]);
     try {
       const body = { service };
       if (service === 'llm') {
         body.url = value('llm_endpoint');
         body.model = value('llm_model');
-        // A typed key wins; otherwise the server uses the saved one unless it's being removed.
-        const key = form.elements.llm_api_key.value.trim();
+        const input = form.elements.llm_api_key;
+        const key = input.value.trim();
         if (key) body.api_key = key;
-        else if ($('#clear-key')?.checked) body.api_key = '';
+        else if (input.dataset.settingAction === 'off') body.api_key = '';
+        else if (input.dataset.settingAction === 'default') body.use_default_key = true;
       } else if (service === 'embeddings') {
         body.url = value('embed_url');
         body.model = value('embed_model');
@@ -2010,12 +2037,13 @@ const FOLLOW_OPTIONS = [['uploads', 'Uploads'], ['streams', 'Finished livestream
 const followOf = (sub) => (sub.uploads && sub.streams ? 'both' : sub.uploads ? 'uploads' : 'streams');
 const followBody = (value) => ({ uploads: value !== 'streams', streams: value !== 'uploads' });
 const KIND_OPTIONS = [['', 'All videos'], ['upload', 'Uploads'], ['stream', 'Livestreams']];
-const RAIL_SHOW = [['all', 'All channels'], ['waiting', 'With videos to clip'], ['autoclip', 'Auto-clipping'],
+const RAIL_SHOW = [['all', 'Any status'], ['waiting', 'With videos to clip'],
   ['failed', 'Check failed'], ['checking', 'Waiting for a check']];
 
-const rail = { text: '', show: 'all' }; // the rail's filter, kept between visits to the page
+const rail = { text: '', show: 'all', autoclipOnly: false }; // filters kept between visits to the page
 let shownSubs = null; // the subscriptions the drawn page shows, so picking a channel needn't fetch them
 let bulk = null; // { stop } while a pasted list is being subscribed to
+let enablingAutoclipAll = false;
 
 async function allSubscriptions() {
   const out = [];
@@ -2033,7 +2061,6 @@ const checkFailed = (sub) => Boolean(sub.check_error) && !sub.check_pending;
 const RAIL_TESTS = {
   all: () => true,
   waiting: (s) => s.unclipped_count > 0,
-  autoclip: (s) => s.autoclip,
   failed: checkFailed,
   checking: (s) => s.check_pending,
 };
@@ -2104,7 +2131,8 @@ function renderRail() {
   if (!list || !subs) return;
   const words = fold(rail.text).split(/\s+/).filter(Boolean);
   const test = RAIL_TESTS[rail.show] || RAIL_TESTS.all;
-  const shown = subs.filter((s) => test(s) && words.every((w) => fold(`${s.name} ${s.handle ?? ''}`).includes(w)));
+  const eligible = rail.autoclipOnly ? subs.filter((s) => s.autoclip) : subs;
+  const shown = eligible.filter((s) => test(s) && words.every((w) => fold(`${s.name} ${s.handle ?? ''}`).includes(w)));
   const { channel } = view.filters;
   const empty = !subs.length ? 'No channels yet: subscribe to one above.'
     : !shown.length ? 'No channels match.' : '';
@@ -2113,13 +2141,17 @@ function renderRail() {
     + (empty ? `<li class="empty">${empty}</li>` : ''), 'data-channel');
 
   $('#rail-total').textContent = subs.length || '';
+  const autoclipAll = $('#sub-autoclip-all');
+  autoclipAll.disabled = enablingAutoclipAll || !subs.some((sub) => !sub.autoclip);
+  autoclipAll.textContent = enablingAutoclipAll ? 'Enabling auto-clip…' : 'Auto-clip all';
   $('#rail-filter').placeholder = `Filter ${subs.length === 1 ? 'the channel' : `${subs.length} channels`}`;
   for (const option of $('#rail-show').options) {
-    const label = `${RAIL_SHOW.find(([value]) => value === option.value)[1]} (${subs.filter(RAIL_TESTS[option.value]).length})`;
+    const count = eligible.filter(RAIL_TESTS[option.value]).length;
+    const label = `${RAIL_SHOW.find(([value]) => value === option.value)[1]} (${count})`;
     if (option.textContent !== label) option.textContent = label;
   }
   const pending = subs.filter((s) => s.check_pending).length;
-  const failed = subs.filter(checkFailed).length;
+  const failed = eligible.filter(checkFailed).length;
   const notes = [
     pending ? `<span class="spinner" aria-hidden="true"></span><span title="Channels are checked one at a time">Checking ${
       pending === 1 ? '1 channel' : `${pending} channels`}…</span>` : '',
@@ -2451,6 +2483,8 @@ async function showSubscriptions(params) {
           aria-controls="rail-list" value="${esc(rail.text)}">
         <select id="rail-show" aria-label="Which channels to list">${RAIL_SHOW.map(([value, label]) =>
     `<option value="${value}" ${value === rail.show ? 'selected' : ''}>${label}</option>`).join('')}</select>
+        <label class="check"><input type="checkbox" id="rail-autoclip" aria-controls="rail-list"
+          ${rail.autoclipOnly ? 'checked' : ''}> Auto-clip enabled only</label>
         <p class="rail-checking" id="rail-checking" aria-live="polite"></p>
         <ul class="rail-list" id="rail-list"></ul>
         <div class="rail-foot">
@@ -2458,6 +2492,8 @@ async function showSubscriptions(params) {
             title="Download every subscription as a JSON file, to import here or in another Yolt">Export</a>
           <button type="button" class="link-button" id="sub-import"
             title="Subscribe to the channels in an exported JSON file">Import…</button>
+          <button type="button" class="link-button" id="sub-autoclip-all" disabled
+            title="Auto-clip newly found videos from every subscribed channel">Auto-clip all</button>
           <input type="file" id="sub-import-file" accept=".json,application/json" hidden>
         </div>
       </nav>
@@ -2528,6 +2564,20 @@ function bindSubscriptionPage() {
     }
   });
 
+  $('#sub-autoclip-all').addEventListener('click', async () => {
+    enablingAutoclipAll = true;
+    renderRail();
+    try {
+      await api('/subscriptions/autoclip', { method: 'POST' });
+      if (onPage()) await refreshSubscriptions({ videos: false });
+    } catch (failure) {
+      alert(failure.message);
+    } finally {
+      enablingAutoclipAll = false;
+      if (onPage()) renderRail();
+    }
+  });
+
   $('#sub-import').addEventListener('click', () => $('#sub-import-file').click());
   $('#sub-import-file').addEventListener('change', (event) => {
     const input = event.currentTarget;
@@ -2570,6 +2620,10 @@ function bindSubscriptionPage() {
     if (onPage()) renderRail();
   };
   show.addEventListener('change', () => setShow(show.value));
+  $('#rail-autoclip').addEventListener('change', (event) => {
+    rail.autoclipOnly = event.currentTarget.checked;
+    if (onPage()) renderRail();
+  });
   $('#rail-checking').addEventListener('click', (event) => {
     const button = event.target.closest('[data-rail-show]');
     if (button) setShow(button.dataset.railShow);

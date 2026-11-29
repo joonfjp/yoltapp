@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import psycopg
 
-from .. import ingest, transcript
+from .. import ingest, transcript, word_blocks
 from ..embed import EMBEDDED_CLIP
 from ..problems import not_found
 from .common import Page, episode_info, iso, keyset_page, speakers_by_episode
@@ -126,16 +126,11 @@ def transcript_text(conn: psycopg.Connection, transcript_id: int) -> str:
 
 
 def words(conn: psycopg.Connection, transcript_id: int, first: int, last: int) -> list[dict]:
-    return conn.execute(
-        """SELECT seq, word, start_ms, end_ms FROM transcript_words
-           WHERE transcript_version_id = %s AND seq BETWEEN %s AND %s ORDER BY seq""",
-        (transcript_id, first, last)).fetchall()
+    [span] = word_blocks.read_ranges(conn, [(transcript_id, first, last)])
+    return [{"seq": w.seq, "word": w.word, "start_ms": w.start_ms, "end_ms": w.end_ms} for w in span]
 
 
 def transcript_srt(conn: psycopg.Connection, transcript_id: int) -> str:
     """Caption rows built from the words, the same SRT Highlightr was given."""
     get_transcript(conn, transcript_id)
-    rows = conn.execute(
-        "SELECT seq, word, start_ms, end_ms FROM transcript_words WHERE transcript_version_id = %s ORDER BY seq",
-        (transcript_id,)).fetchall()
-    return transcript.rows_to_srt(transcript.make_rows(ingest.as_seconds([ingest.Word(**r) for r in rows])))
+    return transcript.rows_to_srt(transcript.make_rows(ingest.as_seconds(word_blocks.read_all(conn, transcript_id))))

@@ -138,16 +138,14 @@ export async function install(app) {
     home: (view) => run('home', view),
     settings(config) {
       if (!listing.length) return '';
-      const locked = config.env_overrides.includes('labs_disabled');
       // Only labs this server has: a deleted lab's name left in the setting would make a save be refused.
       const off = names(config.values.labs_disabled).filter((id) => info(id));
       return `<fieldset><legend>Labs</legend>
-        <input type="hidden" name="labs_disabled" value="${esc(off.join(','))}" ${locked ? 'disabled' : ''}>
+        <input type="hidden" name="labs_disabled" value="${esc(off.join(','))}">
         ${listing.map((lab) => `<label class="field lab-toggle">
-          <span><input type="checkbox" data-lab-toggle value="${esc(lab.id)}" ${off.includes(lab.id) ? '' : 'checked'}
-            ${locked ? 'disabled' : ''}> ${esc(lab.name)} ${badge(lab)}</span>
+          <span><input type="checkbox" data-lab-toggle value="${esc(lab.id)}" ${off.includes(lab.id) ? '' : 'checked'}>
+            ${esc(lab.name)} ${badge(lab)}</span>
           <span class="hint">${esc(lab.summary)}</span></label>`).join('')}
-        ${locked ? '<p class="hint lock">Set by YOLT_LABS_DISABLED.</p>' : ''}
         <p class="hint">Experimental features built on search by meaning. Switch one off to hide it everywhere.</p>
       </fieldset>`;
     },
